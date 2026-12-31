@@ -1,0 +1,631 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { Server, type Socket } from 'socket.io';
+import {
+  GameRuleError,
+  applyMove,
+  createInitialGame,
+  getFinishedCount,
+  resetForRematch,
+  rollDice,
+  type DiceValue,
+  type GameConfig,
+  type GameState,
+  type MatchStats,
+  type PlayerColor,
+  type TokenId,
+} from '../src/game/index.ts';
+import type {
+  AckResult,
+  ChatMessage,
+  DiceRollPayload,
+  EmojiReactionEvent,
+  GotiMovePayload,
+  JoinRoomData,
+  PlayerInfo,
+  RoomSnapshot,
+} from '../src/shared/protocol.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT ?? 3001);
+const ROOM_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_CHAT_HISTORY = 60;
+const MAX_EVENT_IDS = 120;
+
+interface RoomRecord {
+  code: string;
+  status: 'waiting' | 'playing' | 'finished';
+  players: {
+    blue: PlayerInfo | null;
+    yellow: PlayerInfo | null;
+  };
+  config: GameConfig;
+  game: GameState;
+  stats: MatchStats;
+  messages: ChatMessage[];
+  processedEventIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface SocketMeta {
+  roomCode?: string;
+  color?: PlayerColor;
+  sessionId?: string;
+}
+
+const rooms = new Map<string, RoomRecord>();
+const socketMeta = new WeakMap<Socket, SocketMeta>();
+
+function createEmptyStats(now: number): MatchStats {
+  return {
+    startedAt: now,
+    endedAt: null,
+    blue: { rolls: 0, sixes: 0, captures: 0, completed: 0 },
+    yellow: { rolls: 0, sixes: 0, captures: 0, completed: 0 },
+  };
+}
+
+function recordEventId(room: RoomRecord, incomingId: unknown): { eventId: string; duplicate: boolean } {
+  if (typeof incomingId === 'string' && incomingId.length > 0 && incomingId.length <= 64) {
+    if (room.processedEventIds.includes(incomingId)) {
+      return { eventId: incomingId, duplicate: true };
+    }
+    room.processedEventIds.push(incomingId);
+    if (room.processedEventIds.length > MAX_EVENT_IDS) {
+      room.processedEventIds.shift();
+    }
+    return { eventId: incomingId, duplicate: false };
+  }
+  const generated = generateId('evt');
+  room.processedEventIds.push(generated);
+  if (room.processedEventIds.length > MAX_EVENT_IDS) {
+    room.processedEventIds.shift();
+  }
+  return { eventId: generated, duplicate: false };
+}
+
+function sanitizeName(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().replace(/\s+/g, ' ').slice(0, 18);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function generateRoomCode(): string {
+  for (let i = 0; i < 40; i += 1) {
+    const code = String(crypto.randomInt(100000, 1000000));
+    if (!rooms.has(code)) return code;
+  }
+  return String(Date.now()).slice(-6);
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function toSnapshot(room: RoomRecord): RoomSnapshot {
+  const pub = (p: PlayerInfo | null) =>
+    p ? { color: p.color, name: p.name, connected: p.connected } : null;
+
+  return {
+    code: room.code,
+    status: room.status,
+    players: {
+      blue: pub(room.players.blue),
+      yellow: pub(room.players.yellow),
+    },
+    game: room.game,
+    stats: room.stats,
+    config: room.config,
+    messages: room.messages,
+  };
+}
+
+function getValidatedRoomAndPlayer(
+  socket: Socket,
+): { room: RoomRecord; color: PlayerColor; player: PlayerInfo } | null {
+  const meta = socketMeta.get(socket);
+  if (!meta?.roomCode || !meta.color) return null;
+  const room = rooms.get(meta.roomCode);
+  if (!room) return null;
+  const player = room.players[meta.color];
+  if (!player || player.sessionId !== meta.sessionId) return null;
+  return { room, color: meta.color, player };
+}
+
+function detachSocketFromCurrentRoom(socket: Socket, removeIfWaiting: boolean) {
+  const meta = socketMeta.get(socket);
+  if (!meta?.roomCode || !meta.color) return;
+
+  const room = rooms.get(meta.roomCode);
+  if (room) {
+    const player = room.players[meta.color];
+    if (player && player.sessionId === meta.sessionId) {
+      if (removeIfWaiting && room.status === 'waiting') {
+        rooms.delete(room.code);
+      } else {
+        room.players[meta.color] = { ...player, connected: false };
+        room.updatedAt = Date.now();
+        io.to(room.code).emit('roomState', toSnapshot(room));
+      }
+    }
+  }
+  socket.leave(meta.roomCode);
+  socketMeta.set(socket, {});
+}
+
+// Cleanup stale rooms periodically
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, room] of rooms.entries()) {
+    const bothOffline = !room.players.blue?.connected && !room.players.yellow?.connected;
+    if (now - room.updatedAt > ROOM_TTL_MS && bothOffline) {
+      rooms.delete(code);
+    }
+  }
+}, 5 * 60 * 1000).unref();
+
+const app = express();
+app.use(express.json());
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, rooms: rooms.size, uptime: Math.round(process.uptime()) });
+});
+
+const distPath = path.resolve(__dirname, '../dist');
+if (fs.existsSync(distPath)) {
+  app.use(express.static(distPath));
+  app.get(/.*/, (_req, res) => {
+    res.sendFile(path.join(distPath, 'index.html'));
+  });
+}
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: true,
+    methods: ['GET', 'POST'],
+  },
+  pingInterval: 10000,
+  pingTimeout: 20000,
+});
+
+io.on('connection', (socket) => {
+  socketMeta.set(socket, {});
+
+  socket.on(
+    'createRoom',
+    (
+      payload: { name?: string; sessionId?: string; protectSameColorBlock?: boolean },
+      ack?: (res: AckResult<JoinRoomData>) => void,
+    ) => {
+      detachSocketFromCurrentRoom(socket, true);
+
+      const code = generateRoomCode();
+      const sessionId =
+        typeof payload?.sessionId === 'string' && payload.sessionId.length >= 6
+          ? payload.sessionId
+          : generateId('sess');
+      const name = sanitizeName(payload?.name, 'Player 1');
+      const now = Date.now();
+      const config: GameConfig = {
+        protectSameColorBlock: Boolean(payload?.protectSameColorBlock),
+      };
+
+      const room: RoomRecord = {
+        code,
+        status: 'waiting',
+        players: {
+          blue: { color: 'blue', name, connected: true, sessionId },
+          yellow: null,
+        },
+        config,
+        game: createInitialGame({ startingPlayer: 'blue', now, status: 'waiting', config }),
+        stats: createEmptyStats(now),
+        messages: [],
+        processedEventIds: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      rooms.set(code, room);
+      socket.join(code);
+      socketMeta.set(socket, { roomCode: code, color: 'blue', sessionId });
+
+      const snapshot = toSnapshot(room);
+      ack?.({ ok: true, data: { code, color: 'blue', sessionId, snapshot } });
+      io.to(code).emit('roomState', snapshot);
+    },
+  );
+
+  socket.on(
+    'joinRoom',
+    (
+      payload: { code?: string; name?: string; sessionId?: string },
+      ack?: (res: AckResult<JoinRoomData>) => void,
+    ) => {
+      const code = typeof payload?.code === 'string' ? payload.code.replace(/\D/g, '').slice(0, 6) : '';
+      if (code.length !== 6) {
+        ack?.({ ok: false, error: 'Please enter a valid 6-digit room code.' });
+        return;
+      }
+
+      const room = rooms.get(code);
+      if (!room) {
+        ack?.({ ok: false, error: 'Room not found. Check the 6-digit code and try again.' });
+        return;
+      }
+
+      const incomingSession =
+        typeof payload?.sessionId === 'string' && payload.sessionId.length >= 6
+          ? payload.sessionId
+          : generateId('sess');
+
+      if (room.players.blue?.sessionId === incomingSession) {
+        detachSocketFromCurrentRoom(socket, false);
+        room.players.blue = {
+          ...room.players.blue,
+          connected: true,
+          name: sanitizeName(payload?.name, room.players.blue.name),
+        };
+        room.updatedAt = Date.now();
+        socket.join(code);
+        socketMeta.set(socket, { roomCode: code, color: 'blue', sessionId: incomingSession });
+        const snapshot = toSnapshot(room);
+        ack?.({ ok: true, data: { code, color: 'blue', sessionId: incomingSession, snapshot } });
+        io.to(code).emit('roomState', snapshot);
+        return;
+      }
+      if (room.players.yellow?.sessionId === incomingSession) {
+        detachSocketFromCurrentRoom(socket, false);
+        room.players.yellow = {
+          ...room.players.yellow,
+          connected: true,
+          name: sanitizeName(payload?.name, room.players.yellow.name),
+        };
+        room.updatedAt = Date.now();
+        socket.join(code);
+        socketMeta.set(socket, { roomCode: code, color: 'yellow', sessionId: incomingSession });
+        const snapshot = toSnapshot(room);
+        ack?.({ ok: true, data: { code, color: 'yellow', sessionId: incomingSession, snapshot } });
+        io.to(code).emit('roomState', snapshot);
+        return;
+      }
+
+      if (room.players.yellow !== null) {
+        ack?.({ ok: false, error: 'Room is already full (2/2 players).' });
+        return;
+      }
+
+      detachSocketFromCurrentRoom(socket, true);
+
+      const now = Date.now();
+      const name = sanitizeName(payload?.name, 'Player 2');
+      room.players.yellow = { color: 'yellow', name, connected: true, sessionId: incomingSession };
+      room.status = 'playing';
+      room.game = createInitialGame({
+        startingPlayer: 'blue',
+        now,
+        status: 'playing',
+        config: room.config,
+      });
+      room.stats = createEmptyStats(now);
+      room.updatedAt = now;
+
+      socket.join(code);
+      socketMeta.set(socket, { roomCode: code, color: 'yellow', sessionId: incomingSession });
+
+      const snapshot = toSnapshot(room);
+      ack?.({ ok: true, data: { code, color: 'yellow', sessionId: incomingSession, snapshot } });
+      io.to(code).emit('roomState', snapshot);
+    },
+  );
+
+  socket.on(
+    'rejoinRoom',
+    (
+      payload: { code?: string; sessionId?: string },
+      ack?: (res: AckResult<JoinRoomData>) => void,
+    ) => {
+      const code = typeof payload?.code === 'string' ? payload.code.trim() : '';
+      const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : '';
+      const room = rooms.get(code);
+
+      if (!room || !sessionId) {
+        ack?.({ ok: false, error: 'Room expired or not found.' });
+        return;
+      }
+
+      let matchedColor: PlayerColor | null = null;
+      if (room.players.blue?.sessionId === sessionId) matchedColor = 'blue';
+      else if (room.players.yellow?.sessionId === sessionId) matchedColor = 'yellow';
+
+      if (!matchedColor) {
+        ack?.({ ok: false, error: 'Session does not match this room.' });
+        return;
+      }
+
+      room.players[matchedColor] = { ...room.players[matchedColor]!, connected: true };
+      room.updatedAt = Date.now();
+      socket.join(code);
+      socketMeta.set(socket, { roomCode: code, color: matchedColor, sessionId });
+
+      const snapshot = toSnapshot(room);
+      ack?.({ ok: true, data: { code, color: matchedColor, sessionId, snapshot } });
+      io.to(code).emit('roomState', snapshot);
+    },
+  );
+
+  socket.on(
+    'diceRoll',
+    (
+      reqOrAck?: { eventId?: string } | ((res: AckResult<DiceRollPayload>) => void),
+      maybeAck?: (res: AckResult<DiceRollPayload>) => void,
+    ) => {
+      const ack = typeof reqOrAck === 'function' ? reqOrAck : maybeAck;
+      const incomingReq = typeof reqOrAck === 'object' && reqOrAck !== null ? reqOrAck : {};
+
+      const ctx = getValidatedRoomAndPlayer(socket);
+      if (!ctx) {
+        ack?.({ ok: false, error: 'Not in an active room.' });
+        return;
+      }
+
+      const { room, color } = ctx;
+      if (room.status !== 'playing' || room.game.status !== 'playing') {
+        ack?.({ ok: false, error: 'Game is not active yet.' });
+        return;
+      }
+      if (room.game.currentTurn !== color) {
+        ack?.({ ok: false, error: 'Not your turn.' });
+        return;
+      }
+
+      const { eventId, duplicate } = recordEventId(room, incomingReq.eventId);
+      if (duplicate) {
+        ack?.({ ok: false, error: 'Duplicate roll ignored.' });
+        return;
+      }
+
+      try {
+        const now = Date.now();
+        const diceValue = crypto.randomInt(1, 7) as DiceValue;
+        const result = rollDice(room.game, diceValue, { now, autoPlaySingleMove: true });
+        room.game = result.state;
+        room.updatedAt = now;
+
+        // Update authoritative roll stats
+        const pStats = room.stats[color];
+        room.stats = {
+          ...room.stats,
+          [color]: {
+            ...pStats,
+            rolls: pStats.rolls + 1,
+            sixes: pStats.sixes + (diceValue === 6 ? 1 : 0),
+          },
+        };
+
+        let autoMove: GotiMovePayload | null = null;
+        if (result.autoMoveResult) {
+          const moveRes = result.autoMoveResult;
+          const lastMove = moveRes.state.lastEvent?.type === 'move' ? moveRes.state.lastEvent : null;
+
+          const updatedPlayerStats = room.stats[color];
+          room.stats = {
+            ...room.stats,
+            endedAt: moveRes.gameWon ? now : room.stats.endedAt,
+            [color]: {
+              ...updatedPlayerStats,
+              captures: updatedPlayerStats.captures + moveRes.move.captures.length,
+              completed: getFinishedCount(moveRes.state, color),
+            },
+          };
+
+          if (moveRes.gameWon) {
+            room.status = 'finished';
+          }
+          autoMove = {
+            eventId: generateId('amv'),
+            player: color,
+            tokenId: moveRes.move.tokenId,
+            from: moveRes.move.from,
+            to: moveRes.move.to,
+            pathPositions: lastMove ? lastMove.pathPositions : [moveRes.move.to],
+            captured: moveRes.move.captures,
+            reachesHome: moveRes.move.reachesHome,
+            grantsExtraTurn: moveRes.move.grantsExtraTurn,
+            gameWon: moveRes.gameWon,
+            autoPlayed: true,
+            nextState: moveRes.state,
+            stats: room.stats,
+          };
+        }
+
+        const payload: DiceRollPayload = {
+          eventId,
+          player: color,
+          diceValue: result.diceValue,
+          validMoves: result.validMoves,
+          captureOpportunities: result.captureOpportunities,
+          tripleSixCancelled: result.tripleSixCancelled,
+          turnPassed: result.turnPassed,
+          shouldAutoPlayTokenId: result.shouldAutoPlayTokenId,
+          autoMove,
+          nextState: result.state,
+          stats: room.stats,
+        };
+
+        io.to(room.code).emit('diceRoll', payload);
+        ack?.({ ok: true, data: payload });
+      } catch (err) {
+        const message = err instanceof GameRuleError ? err.message : 'Unable to roll dice.';
+        ack?.({ ok: false, error: message });
+      }
+    },
+  );
+
+  socket.on(
+    'gotiMove',
+    (
+      payload: { tokenId?: number; eventId?: string },
+      ack?: (res: AckResult<GotiMovePayload>) => void,
+    ) => {
+      const ctx = getValidatedRoomAndPlayer(socket);
+      if (!ctx) {
+        ack?.({ ok: false, error: 'Not in an active room.' });
+        return;
+      }
+
+      const { room, color } = ctx;
+      if (room.status !== 'playing' || room.game.status !== 'playing') {
+        ack?.({ ok: false, error: 'Game is not active yet.' });
+        return;
+      }
+      if (room.game.currentTurn !== color) {
+        ack?.({ ok: false, error: 'Not your turn.' });
+        return;
+      }
+
+      const { eventId, duplicate } = recordEventId(room, payload?.eventId);
+      if (duplicate) {
+        ack?.({ ok: false, error: 'Duplicate move ignored.' });
+        return;
+      }
+
+      const tokenId = Number(payload?.tokenId) as TokenId;
+      try {
+        const now = Date.now();
+        const result = applyMove(room.game, tokenId, {
+          now,
+          player: color,
+        });
+        room.game = result.state;
+        room.updatedAt = now;
+
+        const pStats = room.stats[color];
+        room.stats = {
+          ...room.stats,
+          endedAt: result.gameWon ? now : room.stats.endedAt,
+          [color]: {
+            ...pStats,
+            captures: pStats.captures + result.move.captures.length,
+            completed: getFinishedCount(result.state, color),
+          },
+        };
+
+        if (result.gameWon) {
+          room.status = 'finished';
+        }
+
+        const lastMove = result.state.lastEvent?.type === 'move' ? result.state.lastEvent : null;
+        const movePayload: GotiMovePayload = {
+          eventId,
+          player: color,
+          tokenId,
+          from: result.move.from,
+          to: result.move.to,
+          pathPositions: lastMove ? lastMove.pathPositions : [result.move.to],
+          captured: result.move.captures,
+          reachesHome: result.move.reachesHome,
+          grantsExtraTurn: result.move.grantsExtraTurn,
+          gameWon: result.gameWon,
+          nextState: result.state,
+          stats: room.stats,
+        };
+
+        io.to(room.code).emit('gotiMove', movePayload);
+        ack?.({ ok: true, data: movePayload });
+      } catch (err) {
+        const message = err instanceof GameRuleError ? err.message : 'Invalid move.';
+        ack?.({ ok: false, error: message });
+      }
+    },
+  );
+
+  socket.on('chatMessage', (payload: { text?: string }, ack?: (res: AckResult) => void) => {
+    const ctx = getValidatedRoomAndPlayer(socket);
+    if (!ctx) {
+      ack?.({ ok: false, error: 'Not in a room.' });
+      return;
+    }
+
+    const text = typeof payload?.text === 'string' ? payload.text.trim().slice(0, 140) : '';
+    if (!text) {
+      ack?.({ ok: false, error: 'Empty message.' });
+      return;
+    }
+
+    const message: ChatMessage = {
+      id: generateId('msg'),
+      senderColor: ctx.color,
+      senderName: ctx.player.name,
+      text,
+      timestamp: Date.now(),
+    };
+
+    ctx.room.messages = [...ctx.room.messages.slice(-(MAX_CHAT_HISTORY - 1)), message];
+    ctx.room.updatedAt = message.timestamp;
+    io.to(ctx.room.code).emit('chatMessage', message);
+    ack?.({ ok: true });
+  });
+
+  socket.on('emojiReaction', (payload: { emoji?: string }) => {
+    const ctx = getValidatedRoomAndPlayer(socket);
+    if (!ctx) return;
+
+    const emoji = typeof payload?.emoji === 'string' ? payload.emoji.slice(0, 8) : '';
+    if (!emoji) return;
+
+    const evt: EmojiReactionEvent = {
+      id: generateId('emj'),
+      senderColor: ctx.color,
+      emoji,
+      timestamp: Date.now(),
+    };
+
+    ctx.room.updatedAt = evt.timestamp;
+    io.to(ctx.room.code).emit('emojiReaction', evt);
+  });
+
+  socket.on('rematch', (ack?: (res: AckResult<RoomSnapshot>) => void) => {
+    const ctx = getValidatedRoomAndPlayer(socket);
+    if (!ctx) {
+      ack?.({ ok: false, error: 'Not in a room.' });
+      return;
+    }
+
+    const { room } = ctx;
+    if (!room.players.blue || !room.players.yellow) {
+      ack?.({ ok: false, error: 'Waiting for both players.' });
+      return;
+    }
+
+    const now = Date.now();
+    room.status = 'playing';
+    room.game = resetForRematch(room.game.winner, { now, config: room.config });
+    room.stats = createEmptyStats(now);
+    room.processedEventIds = [];
+    room.updatedAt = now;
+    const snapshot = toSnapshot(room);
+    io.to(room.code).emit('rematch', snapshot);
+    ack?.({ ok: true, data: snapshot });
+  });
+
+  socket.on('leaveRoom', () => {
+    detachSocketFromCurrentRoom(socket, true);
+  });
+
+  socket.on('disconnect', () => {
+    detachSocketFromCurrentRoom(socket, false);
+  });
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Ludo Raja Socket.io server listening on http://127.0.0.1:${PORT}`);
+});

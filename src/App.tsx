@@ -1,0 +1,1492 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
+import { io, type Socket } from 'socket.io-client';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  MessageCircle,
+  Share2,
+  Smile,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  BASE_POSITION,
+  TURN_DURATION_MS,
+  applyMove,
+  createInitialGame,
+  getFinishedCount,
+  getStepPathPositions,
+  getTokenCoord,
+  resetForRematch,
+  rollDice,
+  type CaptureOpportunity,
+  type DiceValue,
+  type GameState,
+  type MatchStats,
+  type PlayerColor,
+  type TokenId,
+} from './game';
+import {
+  QUICK_EMOJIS,
+  type AckResult,
+  type ChatMessage,
+  type DiceRollPayload,
+  type EmojiReactionEvent,
+  type GotiMovePayload,
+  type JoinRoomData,
+  type RoomSnapshot,
+} from './shared/protocol';
+import { Logo } from './components/Logo';
+import { Board2D, type BoardEffect } from './components/Board2D';
+import { CapturePopup } from './components/CapturePopup';
+import { Dice3D } from './components/Dice3D';
+import { ChatDrawer } from './components/ChatDrawer';
+import { ChatPopup } from './components/ChatPopup';
+import { EmojiOverlay, type FloatingEmojiItem } from './components/EmojiOverlay';
+import { ResultModal } from './components/ResultModal';
+import { soundFx } from './utils/sounds';
+
+type ViewMode = 'home' | 'create_lobby' | 'join_form' | 'game';
+type PlayMode = 'online' | 'demo';
+
+const SESSION_KEY = 'ludo_raja_session_v2';
+const LAST_ROOM_KEY = 'ludo_raja_last_room_v2';
+const NAME_KEY = 'ludo_raja_name_v2';
+const RING_RADIUS = 19;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function getOrCreateSessionId(): string {
+  try {
+    const existing = sessionStorage.getItem(SESSION_KEY);
+    if (existing && existing.length >= 6) return existing;
+    const created = `sess_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+    sessionStorage.setItem(SESSION_KEY, created);
+    return created;
+  } catch {
+    return `sess_${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function randomDiceValue(): DiceValue {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return ((arr[0]! % 6) + 1) as DiceValue;
+  }
+  return (Math.floor(Math.random() * 6) + 1) as DiceValue;
+}
+
+function createInitialStats(now: number): MatchStats {
+  return {
+    startedAt: now,
+    endedAt: null,
+    blue: { rolls: 0, sixes: 0, captures: 0, completed: 0 },
+    yellow: { rolls: 0, sixes: 0, captures: 0, completed: 0 },
+  };
+}
+
+function makeEventId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function AvatarWithTimer({
+  color,
+  name,
+  isActive,
+  progress,
+}: {
+  color: PlayerColor;
+  name: string;
+  isActive: boolean;
+  progress: number; // 0..1 remaining
+}) {
+  const strokeColor = color === 'blue' ? '#5886C6' : '#F0B94D';
+  const offset = RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, progress)));
+
+  return (
+    <div className="avatar-ring-wrap">
+      <svg viewBox="0 0 44 44" className="timer-ring-svg" aria-hidden="true">
+        <circle cx="22" cy="22" r={RING_RADIUS} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="3" />
+        {isActive && (
+          <circle
+            cx="22"
+            cy="22"
+            r={RING_RADIUS}
+            fill="none"
+            stroke={strokeColor}
+            strokeWidth="3"
+            strokeLinecap="round"
+            strokeDasharray={RING_CIRCUMFERENCE}
+            strokeDashoffset={offset}
+            style={{ transition: 'stroke-dashoffset 0.25s linear' }}
+          />
+        )}
+      </svg>
+      <div className={`p-avatar ${color}`}>{name.slice(0, 1).toUpperCase()}</div>
+    </div>
+  );
+}
+
+export function App() {
+  const [view, setView] = useState<ViewMode>('home');
+  const [playMode, setPlayMode] = useState<PlayMode>('online');
+  const [myName, setMyName] = useState<string>(() => {
+    try {
+      return localStorage.getItem(NAME_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [joinCode, setJoinCode] = useState('');
+  const [roomCode, setRoomCode] = useState('');
+  const [myColor, setMyColor] = useState<PlayerColor>('blue');
+  const [players, setPlayers] = useState<RoomSnapshot['players']>({
+    blue: { color: 'blue', name: 'Player 1', connected: true },
+    yellow: { color: 'yellow', name: 'Player 2', connected: true },
+  });
+  const [gameState, setGameState] = useState<GameState>(() => createInitialGame({ now: Date.now() }));
+  const [matchStats, setMatchStats] = useState<MatchStats>(() => createInitialStats(Date.now()));
+  const [protectBlocks, setProtectBlocks] = useState(false);
+  const [captureOpportunities, setCaptureOpportunities] = useState<CaptureOpportunity[]>([]);
+  const [capturePopupOpen, setCapturePopupOpen] = useState(false);
+  const [volume, setVolume] = useState(0.85);
+  const [soundMenuOpen, setSoundMenuOpen] = useState(false);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [unreadChat, setUnreadChat] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [popupMsg, setPopupMsg] = useState<ChatMessage | null>(null);
+  const [emojiTrayOpen, setEmojiTrayOpen] = useState(false);
+  const [floatingEmojis, setFloatingEmojis] = useState<FloatingEmojiItem[]>([]);
+  const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
+  const [secondsLeft, setSecondsLeft] = useState<number>(TURN_DURATION_MS / 1000);
+
+  const [displayDice, setDisplayDice] = useState<DiceValue>(6);
+  const [rollTrigger, setRollTrigger] = useState(0);
+  const [isRolling, setIsRolling] = useState(false);
+  const [isAnimating, setIsAnimating] = useState(false);
+  const [displayOverrides, setDisplayOverrides] = useState<Record<string, number>>({});
+  const [hoppingKey, setHoppingKey] = useState<string | null>(null);
+  const [hopSeq, setHopSeq] = useState(0);
+  const [slidingBackKeys, setSlidingBackKeys] = useState<Set<string>>(new Set());
+  const [boardShake, setBoardShake] = useState(false);
+  const [boardEffects, setBoardEffects] = useState<BoardEffect[]>([]);
+  const fxSeqRef = useRef(1);
+
+  const [muted, setMuted] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; warn?: boolean } | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+
+  const socketRef = useRef<Socket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const popupTimerRef = useRef<number | null>(null);
+  const sessionIdRef = useRef<string>(getOrCreateSessionId());
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const playModeRef = useRef(playMode);
+  playModeRef.current = playMode;
+  const chatOpenRef = useRef(chatOpen);
+  chatOpenRef.current = chatOpen;
+  const myColorRef = useRef(myColor);
+  myColorRef.current = myColor;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const gameRef = useRef(gameState);
+  gameRef.current = gameState;
+  const lockRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const schedule = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(fn, ms);
+    timersRef.current.push(id);
+    return id;
+  }, []);
+
+  const clearScheduled = useCallback(() => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  }, []);
+
+  const showToast = useCallback((text: string, duration = 1600, warn = false) => {
+    setToast({ text, warn });
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), duration);
+  }, []);
+
+  const showChatPopup = useCallback((msg: ChatMessage) => {
+    setPopupMsg(msg);
+    if (popupTimerRef.current !== null) window.clearTimeout(popupTimerRef.current);
+    popupTimerRef.current = window.setTimeout(() => {
+      setPopupMsg((prev) => (prev?.id === msg.id ? null : prev));
+    }, 4500);
+  }, []);
+
+  const spawnEmoji = useCallback(
+    (id: string, emoji: string) => {
+      const xPct = 14 + Math.random() * 68;
+      setFloatingEmojis((prev) => [...prev.slice(-10), { id, emoji, xPct }]);
+      schedule(() => {
+        setFloatingEmojis((prev) => prev.filter((item) => item.id !== id));
+      }, 1600);
+    },
+    [schedule],
+  );
+
+  // Visual turn timer ring (purely visual readout; never alters game rules or server state)
+  useEffect(() => {
+    if (view !== 'game' || gameState.status !== 'playing') return;
+    const update = () => {
+      const rem = Math.max(0, gameRef.current.turnExpiresAt - Date.now());
+      setSecondsLeft(Math.ceil(rem / 1000));
+    };
+    update();
+    const id = window.setInterval(update, 250);
+    return () => window.clearInterval(id);
+  }, [view, gameState.status, gameState.turnExpiresAt]);
+
+  const spawnBoardFx = useCallback(
+    (color: PlayerColor, tokenId: TokenId, position: number, kind: BoardEffect['kind']) => {
+      const coord = getTokenCoord(color, tokenId, position);
+      const id = fxSeqRef.current++;
+      const fxColor = color === 'blue' ? '#1E73E8' : '#E8A900';
+      setBoardEffects((prev) => [...prev.slice(-6), { id, row: coord.row, col: coord.col, kind, color: fxColor }]);
+      schedule(() => {
+        setBoardEffects((prev) => prev.filter((item) => item.id !== id));
+      }, kind === 'ripple' ? 340 : 580);
+    },
+    [schedule],
+  );
+
+  // Step-by-step pawn hop + ripple + smooth slide-back arc on capture
+  const playMoveAnimation = useCallback(
+    (
+      color: PlayerColor,
+      tokenId: TokenId,
+      from: number,
+      to: number,
+      captured: readonly { color: PlayerColor; tokenId: TokenId }[],
+      reachesHome: boolean,
+      grantsExtraTurn: boolean,
+      gameWon: boolean,
+      nextState: GameState,
+      autoPlayed = false,
+    ) => {
+      const tokenKey = `${color}:${tokenId}`;
+      const steps = getStepPathPositions(from, to);
+      setIsAnimating(true);
+
+      let idx = 0;
+      const stepNext = () => {
+        if (idx < steps.length) {
+          const pos = steps[idx]!;
+          setDisplayOverrides({ [tokenKey]: pos });
+          setHoppingKey(tokenKey);
+          setHopSeq((s) => s + 1);
+          spawnBoardFx(color, tokenId, pos, 'ripple');
+          soundFx.stepTick();
+          idx += 1;
+          schedule(stepNext, 420);
+          return;
+        }
+
+        if (captured.length > 0) {
+          soundFx.capturePop();
+          setBoardShake(true);
+          spawnBoardFx(color, tokenId, to, 'capture');
+          const slideSet = new Set(captured.map((c) => `${c.color}:${c.tokenId}`));
+          setSlidingBackKeys(slideSet);
+          setDisplayOverrides((prev) => {
+            const next: Record<string, number> = { ...prev };
+            for (const c of captured) {
+              next[`${c.color}:${c.tokenId}`] = BASE_POSITION;
+            }
+            return next;
+          });
+          showToast('Captured! Bonus turn', 1500);
+          schedule(() => setBoardShake(false), 320);
+          schedule(() => {
+            setSlidingBackKeys(new Set());
+            setDisplayOverrides({});
+            setHoppingKey(null);
+            setGameState(nextState);
+            setIsAnimating(false);
+            lockRef.current = false;
+            if (gameWon) {
+              if (playModeRef.current === 'online' && nextState.winner !== myColorRef.current) {
+                soundFx.defeatSting();
+              } else {
+                soundFx.winFanfare();
+              }
+            }
+          }, 500);
+          return;
+        }
+
+        if (reachesHome) {
+          soundFx.homeChime();
+          spawnBoardFx(color, tokenId, to, 'home');
+          if (!gameWon) showToast('Home! Bonus turn', 1400);
+        } else if (grantsExtraTurn && nextState.lastEvent?.type === 'move' && nextState.lastEvent.diceValue === 6) {
+          showToast(autoPlayed ? '6 — roll again' : 'Rolled 6 — roll again', 1100);
+        } else if (autoPlayed) {
+          showToast('Auto moved', 900);
+        }
+
+        schedule(() => {
+          setDisplayOverrides({});
+          setHoppingKey(null);
+          setGameState(nextState);
+          setIsAnimating(false);
+          lockRef.current = false;
+          if (gameWon) {
+            if (playModeRef.current === 'online' && nextState.winner !== myColorRef.current) {
+              soundFx.defeatSting();
+            } else {
+              soundFx.winFanfare();
+            }
+          }
+        }, 120);
+      };
+
+      stepNext();
+    },
+    [schedule, showToast, spawnBoardFx],
+  );
+
+  useEffect(() => {
+    soundFx.setMuted(muted);
+  }, [muted]);
+
+  useEffect(() => {
+    soundFx.setVolume(volume);
+  }, [volume]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(NAME_KEY, myName);
+    } catch {
+      // ignore
+    }
+  }, [myName]);
+
+  useEffect(() => {
+    const serverUrl = (import.meta.env.VITE_SERVER_URL as string | undefined) || undefined;
+    const socket = io(serverUrl, {
+      transports: ['polling', 'websocket'],
+      reconnection: true,
+      reconnectionDelay: 600,
+      reconnectionAttempts: Infinity,
+    });
+    socketRef.current = socket;
+
+    const applySnapshot = (snapshot: RoomSnapshot) => {
+      setRoomCode(snapshot.code);
+      setPlayers(snapshot.players);
+      setGameState(snapshot.game);
+      if (snapshot.stats) setMatchStats(snapshot.stats);
+      setMessages([...snapshot.messages]);
+      if (snapshot.game.diceValue) setDisplayDice(snapshot.game.diceValue);
+
+      if (snapshot.status === 'playing' || snapshot.status === 'finished') {
+        if (viewRef.current === 'create_lobby' || viewRef.current === 'join_form') {
+          setView('game');
+          setPlayMode('online');
+          soundFx.playerJoined();
+          showToast('Game started', 1200);
+        }
+      }
+    };
+
+    socket.on('connect', () => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      setReconnecting(false);
+
+      try {
+        const lastRoom = sessionStorage.getItem(LAST_ROOM_KEY);
+        if (
+          lastRoom &&
+          playModeRef.current === 'online' &&
+          (viewRef.current === 'game' || viewRef.current === 'create_lobby')
+        ) {
+          socket.emit(
+            'rejoinRoom',
+            { code: lastRoom, sessionId: sessionIdRef.current },
+            (res: AckResult<JoinRoomData>) => {
+              if (res.ok && res.data) {
+                setMyColor(res.data.color);
+                applySnapshot(res.data.snapshot);
+              }
+            },
+          );
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    socket.on('disconnect', () => {
+      if (
+        playModeRef.current === 'online' &&
+        (viewRef.current === 'game' || viewRef.current === 'create_lobby')
+      ) {
+        soundFx.disconnectWarn();
+        reconnectTimerRef.current = window.setTimeout(() => setReconnecting(true), 1500);
+      }
+    });
+
+    socket.on('roomState', (snapshot: RoomSnapshot) => {
+      if (playModeRef.current !== 'online') return;
+      applySnapshot(snapshot);
+    });
+
+    socket.on('diceRoll', (payload: DiceRollPayload) => {
+      if (playModeRef.current !== 'online') return;
+      lockRef.current = true;
+      setIsRolling(true);
+      setCapturePopupOpen(false);
+      setCaptureOpportunities([]);
+      setDisplayDice(payload.diceValue);
+      setRollTrigger((n) => n + 1);
+      if (payload.stats) setMatchStats(payload.stats);
+      soundFx.diceRattle(payload.eventId);
+
+      schedule(() => {
+        setIsRolling(false);
+        if (payload.tripleSixCancelled) {
+          soundFx.tripleCancel();
+          setGameState(payload.nextState);
+          showToast('Three 6s — turn passed', 1700, true);
+          lockRef.current = false;
+          return;
+        }
+        if (payload.turnPassed) {
+          setGameState(payload.nextState);
+          showToast('No move — turn passed', 1100);
+          lockRef.current = false;
+          return;
+        }
+        if (payload.diceValue === 6) {
+          soundFx.six();
+        }
+        // UNIVERSAL CAPTURE DETECTION (works for dice 1, 2, 3, 4, 5 & 6!)
+        if (payload.captureOpportunities && payload.captureOpportunities.length > 0) {
+          setCaptureOpportunities([...payload.captureOpportunities]);
+          setGameState(payload.nextState);
+          if (payload.player === myColorRef.current) {
+            soundFx.captureWarning();
+            setCapturePopupOpen(true);
+          } else {
+            showToast('Watch out — capture chance!', 1800, true);
+          }
+          lockRef.current = false;
+          return;
+        }
+        if (payload.autoMove) {
+          const mv = payload.autoMove;
+          if (mv.stats) setMatchStats(mv.stats);
+          schedule(() => {
+            playMoveAnimation(
+              mv.player,
+              mv.tokenId,
+              mv.from,
+              mv.to,
+              mv.captured,
+              mv.reachesHome,
+              mv.grantsExtraTurn,
+              mv.gameWon,
+              mv.nextState,
+              true,
+            );
+          }, 450);
+          return;
+        }
+        setGameState(payload.nextState);
+        lockRef.current = false;
+      }, 720);
+    });
+
+    socket.on('gotiMove', (payload: GotiMovePayload) => {
+      if (playModeRef.current !== 'online') return;
+      lockRef.current = true;
+      setCapturePopupOpen(false);
+      setCaptureOpportunities([]);
+      if (payload.stats) setMatchStats(payload.stats);
+      playMoveAnimation(
+        payload.player,
+        payload.tokenId,
+        payload.from,
+        payload.to,
+        payload.captured,
+        payload.reachesHome,
+        payload.grantsExtraTurn,
+        payload.gameWon,
+        payload.nextState,
+        payload.autoPlayed ?? false,
+      );
+    });
+
+    socket.on('chatMessage', (msg: ChatMessage) => {
+      if (playModeRef.current !== 'online') return;
+      setMessages((prev) => [...prev.slice(-59), msg]);
+      if (!chatOpenRef.current) {
+        showChatPopup(msg);
+        if (msg.senderColor !== myColorRef.current) {
+          setUnreadChat(true);
+          if (!mutedRef.current) soundFx.chatPing();
+        }
+      }
+    });
+
+    socket.on('emojiReaction', (evt: EmojiReactionEvent) => {
+      if (playModeRef.current !== 'online') return;
+      spawnEmoji(evt.id, evt.emoji);
+    });
+
+    socket.on('rematch', (snapshot: RoomSnapshot) => {
+      if (playModeRef.current !== 'online') return;
+      clearScheduled();
+      lockRef.current = false;
+      setIsRolling(false);
+      setIsAnimating(false);
+      setCapturePopupOpen(false);
+      setCaptureOpportunities([]);
+      setDisplayOverrides({});
+      setHoppingKey(null);
+      setSlidingBackKeys(new Set());
+      setGameState(snapshot.game);
+      if (snapshot.stats) setMatchStats(snapshot.stats);
+      setPlayers(snapshot.players);
+      soundFx.rematchChime();
+      showToast('New game started', 1200);
+    });
+
+    return () => {
+      if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
+      if (popupTimerRef.current !== null) window.clearTimeout(popupTimerRef.current);
+      clearScheduled();
+      socket.disconnect();
+    };
+  }, [clearScheduled, playMoveAnimation, schedule, showChatPopup, showToast, spawnEmoji]);
+
+  const effectiveName = myName.trim() || 'Player 1';
+
+  const handleCreateRoom = () => {
+    const serverUrl = (import.meta.env.VITE_SERVER_URL as string | undefined) || undefined;
+    if (import.meta.env.PROD && !serverUrl && !socketRef.current?.connected) {
+      setErrorMsg('Online backend not configured yet (set VITE_SERVER_URL). Use Quick Demo below to play now!');
+      return;
+    }
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) {
+      setErrorMsg('Connecting to server... please wait a second.');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    setPlayMode('online');
+
+    socket.emit(
+      'createRoom',
+      { name: effectiveName, sessionId: sessionIdRef.current, protectSameColorBlock: protectBlocks },
+      (res: AckResult<JoinRoomData>) => {
+        setBusy(false);
+        if (!res.ok || !res.data) {
+          setErrorMsg(res.error ?? 'Could not create room.');
+          return;
+        }
+        setRoomCode(res.data.code);
+        setMyColor(res.data.color);
+        setPlayers(res.data.snapshot.players);
+        setGameState(res.data.snapshot.game);
+        if (res.data.snapshot.stats) setMatchStats(res.data.snapshot.stats);
+        setMessages([]);
+        setUnreadChat(false);
+        setPopupMsg(null);
+        setCaptureOpportunities([]);
+        setCapturePopupOpen(false);
+        try {
+          sessionStorage.setItem(LAST_ROOM_KEY, res.data.code);
+        } catch {
+          // ignore
+        }
+        setView('create_lobby');
+      },
+    );
+  };
+
+  const handleJoinRoom = () => {
+    const clean = joinCode.replace(/\D/g, '').slice(0, 6);
+    if (clean.length !== 6) {
+      setErrorMsg('Enter a 6-digit room code.');
+      return;
+    }
+    const serverUrl = (import.meta.env.VITE_SERVER_URL as string | undefined) || undefined;
+    if (import.meta.env.PROD && !serverUrl && !socketRef.current?.connected) {
+      setErrorMsg('Online backend not configured yet (set VITE_SERVER_URL). Use Quick Demo below to play now!');
+      return;
+    }
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) {
+      setErrorMsg('Connecting to server... please try again.');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    setPlayMode('online');
+
+    socket.emit(
+      'joinRoom',
+      { code: clean, name: myName.trim() || 'Player 2', sessionId: sessionIdRef.current },
+      (res: AckResult<JoinRoomData>) => {
+        setBusy(false);
+        if (!res.ok || !res.data) {
+          setErrorMsg(res.error ?? 'Unable to join room.');
+          return;
+        }
+        setRoomCode(res.data.code);
+        setMyColor(res.data.color);
+        setPlayers(res.data.snapshot.players);
+        setGameState(res.data.snapshot.game);
+        setMessages([...res.data.snapshot.messages]);
+        setUnreadChat(false);
+        setPopupMsg(null);
+        try {
+          sessionStorage.setItem(LAST_ROOM_KEY, res.data.code);
+        } catch {
+          // ignore
+        }
+        setView('game');
+      },
+    );
+  };
+
+  const handleStartDemo = () => {
+    clearScheduled();
+    lockRef.current = false;
+    setPlayMode('demo');
+    setErrorMsg(null);
+    setMyColor('blue');
+    setRoomCode('DEMO2P');
+    setPlayers({
+      blue: { color: 'blue', name: myName.trim() || 'Player 1', connected: true },
+      yellow: { color: 'yellow', name: 'Player 2', connected: true },
+    });
+    const now = Date.now();
+    setGameState(
+      createInitialGame({
+        startingPlayer: 'blue',
+        now,
+        config: { protectSameColorBlock: protectBlocks },
+      }),
+    );
+    setMatchStats(createInitialStats(now));
+    setCaptureOpportunities([]);
+    setCapturePopupOpen(false);
+    setMessages([]);
+    setUnreadChat(false);
+    setPopupMsg(null);
+    setDisplayDice(6);
+    setToast(null);
+    setReconnecting(false);
+    setConfirmLeaveOpen(false);
+    setView('game');
+  };
+
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(roomCode);
+      setCopied(true);
+      schedule(() => setCopied(false), 1600);
+    } catch {
+      showToast(`Code: ${roomCode}`, 1600);
+    }
+  };
+
+  const handleRollDice = () => {
+    if (lockRef.current || isRolling || isAnimating) return;
+    const current = gameRef.current;
+    if (current.status !== 'playing' || current.phase !== 'rolling') return;
+
+    if (playMode === 'online') {
+      if (current.currentTurn !== myColor) return;
+      lockRef.current = true;
+      socketRef.current?.emit(
+        'diceRoll',
+        { eventId: makeEventId('roll') },
+        (res: AckResult<DiceRollPayload>) => {
+          if (!res.ok) {
+            lockRef.current = false;
+            if (res.error) showToast(res.error, 1400, true);
+          }
+        },
+      );
+      return;
+    }
+
+    lockRef.current = true;
+    const rolled = randomDiceValue();
+    setCapturePopupOpen(false);
+    setCaptureOpportunities([]);
+    setDisplayDice(rolled);
+    setRollTrigger((n) => n + 1);
+    setIsRolling(true);
+    soundFx.diceRattle();
+
+    schedule(() => {
+      setIsRolling(false);
+      const latest = gameRef.current;
+      const rollColor = latest.currentTurn;
+      const res = rollDice(latest, rolled, { now: Date.now(), autoPlaySingleMove: true });
+
+      setMatchStats((prev) => ({
+        ...prev,
+        [rollColor]: {
+          ...prev[rollColor],
+          rolls: prev[rollColor].rolls + 1,
+          sixes: prev[rollColor].sixes + (rolled === 6 ? 1 : 0),
+        },
+      }));
+
+      if (res.tripleSixCancelled) {
+        soundFx.tripleCancel();
+        setGameState(res.state);
+        showToast('Three 6s — turn passed', 1700, true);
+        lockRef.current = false;
+        return;
+      }
+      if (res.turnPassed) {
+        setGameState(res.state);
+        showToast('No move — turn passed', 1100);
+        lockRef.current = false;
+        return;
+      }
+      if (rolled === 6) soundFx.six();
+
+      // UNIVERSAL CAPTURE DETECTION in Demo Mode too!
+      if (res.captureOpportunities.length > 0) {
+        soundFx.captureWarning();
+        setCaptureOpportunities([...res.captureOpportunities]);
+        setCapturePopupOpen(true);
+        setGameState(res.state);
+        lockRef.current = false;
+        return;
+      }
+
+      if (res.autoMoveResult) {
+        const mv = res.autoMoveResult;
+        const fromPos = latest.tokens[rollColor][mv.move.tokenId].position;
+        setMatchStats((prev) => ({
+          ...prev,
+          endedAt: mv.gameWon ? Date.now() : prev.endedAt,
+          [rollColor]: {
+            ...prev[rollColor],
+            captures: prev[rollColor].captures + mv.move.captures.length,
+            completed: getFinishedCount(mv.state, rollColor),
+          },
+        }));
+        schedule(() => {
+          playMoveAnimation(
+            rollColor,
+            mv.move.tokenId,
+            fromPos,
+            mv.move.to,
+            mv.move.captures,
+            mv.move.reachesHome,
+            mv.move.grantsExtraTurn,
+            mv.gameWon,
+            mv.state,
+            true,
+          );
+        }, 450);
+        return;
+      }
+      setGameState(res.state);
+      lockRef.current = false;
+    }, 720);
+  };
+
+  const handleTokenClick = (tokenId: TokenId) => {
+    if (lockRef.current || isRolling || isAnimating) return;
+    const current = gameRef.current;
+    if (current.status !== 'playing' || current.phase !== 'moving') return;
+    if (!current.validMoves.includes(tokenId)) return;
+
+    if (playMode === 'online') {
+      if (current.currentTurn !== myColor) return;
+      lockRef.current = true;
+      setCapturePopupOpen(false);
+      setCaptureOpportunities([]);
+      socketRef.current?.emit(
+        'gotiMove',
+        { tokenId, eventId: makeEventId('move') },
+        (res: AckResult<GotiMovePayload>) => {
+          if (!res.ok) {
+            lockRef.current = false;
+            if (res.error) showToast(res.error, 1400, true);
+          }
+        },
+      );
+      return;
+    }
+
+    lockRef.current = true;
+    setCapturePopupOpen(false);
+    setCaptureOpportunities([]);
+    const mover = current.currentTurn;
+    const movedToken = current.tokens[mover][tokenId];
+    const moveRes = applyMove(current, tokenId, { now: Date.now() });
+    setMatchStats((prev) => ({
+      ...prev,
+      endedAt: moveRes.gameWon ? Date.now() : prev.endedAt,
+      [mover]: {
+        ...prev[mover],
+        captures: prev[mover].captures + moveRes.move.captures.length,
+        completed: getFinishedCount(moveRes.state, mover),
+      },
+    }));
+    playMoveAnimation(
+      mover,
+      tokenId,
+      movedToken.position,
+      moveRes.move.to,
+      moveRes.move.captures,
+      moveRes.move.reachesHome,
+      moveRes.move.grantsExtraTurn,
+      moveRes.gameWon,
+      moveRes.state,
+      false,
+    );
+  };
+
+  const handleSendChat = (text: string) => {
+    if (playMode === 'online') {
+      socketRef.current?.emit('chatMessage', { text });
+      return;
+    }
+    const senderColor = gameRef.current.currentTurn;
+    const senderName = players[senderColor]?.name ?? senderColor;
+    const msg: ChatMessage = {
+      id: `demo_${Date.now()}_${Math.random()}`,
+      senderColor,
+      senderName,
+      text,
+      timestamp: Date.now(),
+    };
+    setMessages((prev) => [...prev.slice(-59), msg]);
+    setChatOpen(false);
+    showChatPopup(msg);
+  };
+
+  const handleSendEmoji = (emoji: string) => {
+    setEmojiTrayOpen(false);
+    if (playMode === 'online') {
+      socketRef.current?.emit('emojiReaction', { emoji });
+      return;
+    }
+    spawnEmoji(`emj_${Date.now()}_${Math.random()}`, emoji);
+  };
+
+  const handleRematch = () => {
+    if (playMode === 'online') {
+      socketRef.current?.emit('rematch');
+      return;
+    }
+    clearScheduled();
+    lockRef.current = false;
+    setDisplayOverrides({});
+    setHoppingKey(null);
+    setSlidingBackKeys(new Set());
+    setGameState(resetForRematch(gameState.winner, { now: Date.now(), config: { protectSameColorBlock: protectBlocks } }));
+    setMatchStats(createInitialStats(Date.now()));
+    setCaptureOpportunities([]);
+    setCapturePopupOpen(false);
+    soundFx.rematchChime();
+  };
+
+  const handleBackHome = () => {
+    clearScheduled();
+    lockRef.current = false;
+    setChatOpen(false);
+    setPopupMsg(null);
+    setEmojiTrayOpen(false);
+    setConfirmLeaveOpen(false);
+    setErrorMsg(null);
+    setReconnecting(false);
+    setToast(null);
+    if (playMode === 'online') {
+      socketRef.current?.emit('leaveRoom');
+      try {
+        sessionStorage.removeItem(LAST_ROOM_KEY);
+      } catch {
+        // ignore
+      }
+    }
+    setView('home');
+  };
+
+  const isMyTurn = playMode === 'demo' || gameState.currentTurn === myColor;
+  const canRoll = gameState.status === 'playing' && gameState.phase === 'rolling' && isMyTurn && !isAnimating;
+  const canMove = gameState.status === 'playing' && gameState.phase === 'moving' && isMyTurn && !isRolling && !isAnimating;
+
+  const blueName = players.blue?.name ?? 'Player 1';
+  const yellowName = players.yellow?.name ?? 'Player 2';
+  const blueHome = getFinishedCount(gameState, 'blue');
+  const yellowHome = getFinishedCount(gameState, 'yellow');
+  const timerProgress = secondsLeft / (TURN_DURATION_MS / 1000);
+
+  // Every player ALWAYS sees their OWN home yard & card at BOTTOM-LEFT,
+  // and their opponent's home yard & card at TOP-RIGHT!
+  const viewerColor: PlayerColor = playMode === 'online' ? myColor : 'blue';
+  const opponentColor: PlayerColor = viewerColor === 'blue' ? 'yellow' : 'blue';
+  const myDisplayName = viewerColor === 'blue' ? blueName : yellowName;
+  const oppDisplayName = opponentColor === 'blue' ? blueName : yellowName;
+  const myHomeCount = viewerColor === 'blue' ? blueHome : yellowHome;
+  const oppHomeCount = opponentColor === 'blue' ? blueHome : yellowHome;
+
+  const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(
+    `Play Ludo Raja with me! Room Code: ${roomCode}`,
+  )}`;
+
+  const opponentOffline =
+    playMode === 'online' &&
+    view === 'game' &&
+    ((myColor === 'blue' && players.yellow && !players.yellow.connected) ||
+      (myColor === 'yellow' && players.blue && !players.blue.connected));
+
+  // Hindi/Hinglish friendly turn indicator: "Aapki baari" / "Dost ki baari"
+  const turnLabel = toast
+    ? toast.text
+    : isRolling
+      ? 'Rolling...'
+      : isAnimating
+        ? 'Moving...'
+        : isMyTurn
+          ? gameState.phase === 'moving'
+            ? 'Aapki baari · Goti chuno'
+            : 'Aapki baari'
+          : 'Dost ki baari';
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="viewport-stage">
+        <div className="phone-frame">
+          <EmojiOverlay items={floatingEmojis} />
+
+          {view === 'game' && (
+            <ChatPopup
+              message={chatOpen ? null : popupMsg}
+              onTap={() => {
+                setPopupMsg(null);
+                setChatOpen(true);
+                setUnreadChat(false);
+              }}
+            />
+          )}
+
+          <AnimatePresence mode="wait">
+            {/* HOME — Exact user mockup with borderless 3D blended hero image */}
+            {view === 'home' && (
+              <motion.main
+                key="home"
+                className="home-hero-screen"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.16 }}
+              >
+                {/* Top Status Pills */}
+                <div className="home-top-pills">
+                  <span className="pill-gold-outline">2-PLAYER ONLINE</span>
+                  <span className="pill-private">
+                    <span className="pill-private-dot" />
+                    Private Room
+                  </span>
+                </div>
+
+                {/* Borderless 3D Floating Hero Artwork */}
+                <div className="hero-3d-stage">
+                  <motion.img
+                    src="/hero-ludo-raja.jpg"
+                    alt="Ludo Raja — Played With Love"
+                    className="hero-3d-img"
+                    animate={{ y: [0, -6, 0], rotateX: [2, 0, 2] }}
+                    transition={{ duration: 6, repeat: Infinity, ease: 'easeInOut' }}
+                  />
+                  <div className="hero-blend-top" aria-hidden="true" />
+                  <div className="hero-blend-bottom" aria-hidden="true" />
+                </div>
+
+                {/* Bottom Translucent Glass Card */}
+                <motion.div
+                  className="home-glass-card"
+                  initial={{ y: 18, opacity: 0 }}
+                  animate={{ y: 0, opacity: 1 }}
+                  transition={{ duration: 0.28, ease: 'easeOut' }}
+                >
+                  <h1 className="glass-title">LUDO RAJA</h1>
+                  <p className="glass-subtitle">Play together from any two cities</p>
+
+                  <div className="glass-field">
+                    <label htmlFor="player-name" className="glass-label">
+                      YOUR NAME
+                    </label>
+                    <input
+                      id="player-name"
+                      type="text"
+                      maxLength={18}
+                      className="glass-input"
+                      value={myName}
+                      onChange={(e) => setMyName(e.target.value)}
+                      placeholder="Enter your name"
+                    />
+                  </div>
+
+                  {errorMsg && <div className="error-pill">{errorMsg}</div>}
+
+                  <button type="button" className="btn-create-gold" onClick={handleCreateRoom} disabled={busy}>
+                    <span aria-hidden="true">👑</span>
+                    <span>{busy ? 'Creating...' : 'Create Room'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-join-glass"
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setView('join_form');
+                    }}
+                  >
+                    <span aria-hidden="true">🔑</span>
+                    <span>Join Room</span>
+                  </button>
+                </motion.div>
+
+                <button type="button" className="home-demo-link" onClick={handleStartDemo}>
+                  Quick Demo · Same Phone
+                </button>
+              </motion.main>
+            )}
+
+            {/* LOBBY */}
+            {view === 'create_lobby' && (
+              <motion.main
+                key="lobby"
+                className="home-screen"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+              >
+                <Logo />
+
+                <div className="home-card">
+                  <div className="room-code-box">
+                    <div className="room-code-label">6-Digit Room Code</div>
+                    <div className="room-code-digits">{roomCode}</div>
+                  </div>
+
+                  <button type="button" className="btn-outline" onClick={handleCopyCode}>
+                    {copied ? <Check size={17} /> : <Copy size={17} />}
+                    {copied ? 'Copied' : 'Copy Code'}
+                  </button>
+
+                  <a href={whatsappUrl} target="_blank" rel="noreferrer" className="btn-whatsapp">
+                    <Share2 size={17} />
+                    Share on WhatsApp
+                  </a>
+
+                  <button
+                    type="button"
+                    className="mode-toggle"
+                    onClick={() => setProtectBlocks((v) => !v)}
+                  >
+                    <span>Same-colour block protection</span>
+                    <span className={`mode-toggle-badge ${protectBlocks ? 'on' : ''}`}>
+                      {protectBlocks ? 'ON' : 'Classic'}
+                    </span>
+                  </button>
+
+                  <div style={{ display: 'flex', justifyContent: 'center' }}>
+                    <span className="waiting-pill">
+                      <span className="pulse-dot" />
+                      Waiting for Player 2...
+                    </span>
+                  </div>
+
+                  <button type="button" className="btn-outline" onClick={handleStartDemo}>
+                    Quick Test (Demo Mode)
+                  </button>
+                </div>
+
+                <button type="button" className="text-link-btn" onClick={handleBackHome}>
+                  ← Back to Home
+                </button>
+              </motion.main>
+            )}
+
+            {/* JOIN */}
+            {view === 'join_form' && (
+              <motion.main
+                key="join"
+                className="home-screen"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+              >
+                <Logo />
+
+                <div className="home-card">
+                  <div className="field-group">
+                    <label htmlFor="room-code-input" className="field-label">
+                      Enter 6-Digit Room Code
+                    </label>
+                    <input
+                      id="room-code-input"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      className="field-input code-input"
+                      value={joinCode}
+                      onChange={(e) => setJoinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="000000"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    className="mode-toggle"
+                    onClick={() => setProtectBlocks((v) => !v)}
+                  >
+                    <span>Same-colour block protection</span>
+                    <span className={`mode-toggle-badge ${protectBlocks ? 'on' : ''}`}>
+                      {protectBlocks ? 'ON' : 'Classic'}
+                    </span>
+                  </button>
+
+                  {errorMsg && <div className="error-pill">{errorMsg}</div>}
+
+                  <button type="button" className="btn-primary" onClick={handleJoinRoom} disabled={busy}>
+                    {busy ? 'Joining...' : 'Join Game'}
+                  </button>
+                </div>
+
+                <button type="button" className="text-link-btn" onClick={handleBackHome}>
+                  ← Back to Home
+                </button>
+              </motion.main>
+            )}
+
+            {/* GAME SCREEN */}
+            {view === 'game' && (
+              <motion.main
+                key="game"
+                className="game-screen"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.14 }}
+              >
+                {/* 1. Compact Header: Back | Tap-to-copy Room Code | Sound */}
+                <header className="compact-header">
+                  <button
+                    type="button"
+                    className="hdr-btn"
+                    onClick={() => setConfirmLeaveOpen(true)}
+                    aria-label="Leave game"
+                  >
+                    <ArrowLeft size={18} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="room-copy-pill"
+                    onClick={handleCopyCode}
+                    aria-label="Copy room code"
+                  >
+                    <span className={`conn-dot ${reconnecting || opponentOffline ? 'warn' : ''}`} />
+                    <span>
+                      {reconnecting
+                        ? 'Reconnecting...'
+                        : opponentOffline
+                          ? 'Offline'
+                          : copied
+                            ? 'Copied!'
+                            : roomCode}
+                    </span>
+                    {!reconnecting && !opponentOffline && (copied ? <Check size={13} /> : <Copy size={13} />)}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="hdr-btn"
+                    onClick={() => setSoundMenuOpen((v) => !v)}
+                    aria-label="Sound settings"
+                  >
+                    {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                  </button>
+                </header>
+
+                <AnimatePresence>
+                  {soundMenuOpen && (
+                    <motion.div
+                      className="sound-popover"
+                      initial={{ opacity: 0, y: -8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={{ duration: 0.14 }}
+                    >
+                      <div className="sound-row">
+                        <span>Sound Effects</span>
+                        <button
+                          type="button"
+                          className="mode-toggle-badge on"
+                          onClick={() => setMuted((m) => !m)}
+                          style={{ border: 'none', cursor: 'pointer' }}
+                        >
+                          {muted ? 'Muted' : 'On'}
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={muted ? 0 : volume}
+                        className="sound-slider"
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setVolume(next);
+                          if (next > 0 && muted) setMuted(false);
+                        }}
+                        aria-label="Master volume"
+                      />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {/* 2. Opponent Card — adjacent to TOP-RIGHT opponent yard */}
+                <div className="corner-row top-right">
+                  <div className={`player-chip mirrored ${gameState.currentTurn === opponentColor ? `active-${opponentColor}` : ''}`}>
+                    <AvatarWithTimer
+                      color={opponentColor}
+                      name={oppDisplayName}
+                      isActive={gameState.status === 'playing' && gameState.currentTurn === opponentColor}
+                      progress={timerProgress}
+                    />
+                    <div className="chip-info">
+                      <span className="chip-name">{oppDisplayName}</span>
+                      <div className="chip-dots" aria-label={`${oppHomeCount} of 4 home`}>
+                        {gameState.status === 'playing' && gameState.currentTurn === opponentColor && (
+                          <span className="chip-timer-sec">{secondsLeft}s</span>
+                        )}
+                        {[0, 1, 2, 3].map((i) => (
+                          <span key={i} className={`home-dot ${i < oppHomeCount ? `done-${opponentColor}` : ''}`} />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. Classic 4-Colour Ludo Board (ALWAYS rotated so viewer = bottom-left!) */}
+                <div className="board-wrap">
+                  <Board2D
+                    tokens={gameState.tokens}
+                    displayOverrides={displayOverrides}
+                    validMoves={gameState.validMoves}
+                    captureTokenIds={captureOpportunities.map((o) => o.tokenId)}
+                    currentTurn={gameState.currentTurn}
+                    viewerColor={viewerColor}
+                    canMove={canMove}
+                    hoppingKey={hoppingKey}
+                    hopSeq={hopSeq}
+                    slidingBackKeys={slidingBackKeys}
+                    shake={boardShake}
+                    effects={boardEffects}
+                    onTokenClick={handleTokenClick}
+                  />
+                </div>
+
+                {/* 4. Your Card — adjacent to BOTTOM-LEFT own yard */}
+                <div className="corner-row bottom-left">
+                  <div className={`player-chip ${gameState.currentTurn === viewerColor ? `active-${viewerColor}` : ''}`}>
+                    <AvatarWithTimer
+                      color={viewerColor}
+                      name={myDisplayName}
+                      isActive={gameState.status === 'playing' && gameState.currentTurn === viewerColor}
+                      progress={timerProgress}
+                    />
+                    <div className="chip-info">
+                      <span className="chip-name">{myDisplayName}</span>
+                      <div className="chip-dots" aria-label={`${myHomeCount} of 4 home`}>
+                        {[0, 1, 2, 3].map((i) => (
+                          <span key={i} className={`home-dot ${i < myHomeCount ? `done-${viewerColor}` : ''}`} />
+                        ))}
+                        {gameState.status === 'playing' && gameState.currentTurn === viewerColor && (
+                          <span className="chip-timer-sec">{secondsLeft}s</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 5. Bottom Action Dock: Round Chat | Larger Ivory 3D Dice | Round Emoji */}
+                <footer className="action-dock">
+                  <AnimatePresence>
+                    {emojiTrayOpen && (
+                      <motion.div
+                        className="emoji-tray"
+                        initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: 8, scale: 0.96 }}
+                        transition={{ duration: 0.14 }}
+                      >
+                        {QUICK_EMOJIS.map((emoji) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            className="emoji-pick"
+                            onClick={() => handleSendEmoji(emoji)}
+                            aria-label={`Send ${emoji}`}
+                          >
+                            {emoji}
+                          </button>
+                        ))}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  <button
+                    type="button"
+                    className={`round-icon-btn ${chatOpen ? 'active' : ''}`}
+                    onClick={() => {
+                      setEmojiTrayOpen(false);
+                      setPopupMsg(null);
+                      setChatOpen(true);
+                      setUnreadChat(false);
+                    }}
+                    aria-label="Open chat"
+                  >
+                    <MessageCircle size={20} />
+                    {unreadChat && <span className="unread-dot" aria-label="Unread message" />}
+                  </button>
+
+                  <div className="dice-center-col">
+                    <div
+                      className={`turn-status-text ${
+                        toast
+                          ? toast.warn
+                            ? 'warn'
+                            : 'toast'
+                          : isMyTurn
+                            ? `mine-${gameState.currentTurn}`
+                            : ''
+                      }`}
+                    >
+                      <span>{turnLabel}</span>
+                      {gameState.consecutiveSixes > 0 && !toast && (
+                        <span className="dice-streak">{gameState.consecutiveSixes}×6</span>
+                      )}
+                    </div>
+
+                    <Dice3D
+                      value={displayDice}
+                      rollTrigger={rollTrigger}
+                      rolling={isRolling}
+                      canRoll={canRoll}
+                      currentTurn={gameState.currentTurn}
+                      onRoll={handleRollDice}
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`round-icon-btn ${emojiTrayOpen ? 'active' : ''}`}
+                    onClick={() => setEmojiTrayOpen((open) => !open)}
+                    aria-label="Send emoji"
+                  >
+                    <Smile size={20} />
+                  </button>
+                </footer>
+
+                <ChatDrawer
+                  open={chatOpen}
+                  messages={messages}
+                  myColor={playMode === 'demo' ? gameState.currentTurn : myColor}
+                  onClose={() => setChatOpen(false)}
+                  onSend={handleSendChat}
+                />
+
+                {/* Confirm Leave Dialog */}
+                <AnimatePresence>
+                  {confirmLeaveOpen && (
+                    <motion.div
+                      className="confirm-overlay"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                    >
+                      <motion.div
+                        className="confirm-card"
+                        initial={{ scale: 0.92, y: 12, opacity: 0 }}
+                        animate={{ scale: 1, y: 0, opacity: 1 }}
+                        exit={{ scale: 0.94, opacity: 0 }}
+                        transition={{ duration: 0.16 }}
+                      >
+                        <h3 className="confirm-title">Game chhodna hai?</h3>
+                        <p className="confirm-sub">You will return to the Home screen.</p>
+                        <div className="confirm-actions">
+                          <button type="button" className="btn-outline" onClick={() => setConfirmLeaveOpen(false)}>
+                            Ruko
+                          </button>
+                          <button type="button" className="btn-danger" onClick={handleBackHome}>
+                            Leave
+                          </button>
+                        </div>
+                      </motion.div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </motion.main>
+            )}
+          </AnimatePresence>
+
+          <CapturePopup
+            open={view === 'game' && capturePopupOpen && captureOpportunities.length > 0}
+            opportunities={captureOpportunities}
+            attackerName={gameState.currentTurn === 'blue' ? blueName : yellowName}
+            opponentName={gameState.currentTurn === 'blue' ? yellowName : blueName}
+            onSelectStrike={(tokenId) => handleTokenClick(tokenId)}
+            onViewBoard={() => setCapturePopupOpen(false)}
+          />
+
+          <AnimatePresence>
+            {view === 'game' && gameState.status === 'finished' && gameState.winner && (
+              <ResultModal
+                winner={gameState.winner}
+                isLocalWinner={playMode === 'demo' || gameState.winner === myColor}
+                winnerName={gameState.winner === 'blue' ? blueName : yellowName}
+                blueName={blueName}
+                yellowName={yellowName}
+                blueHome={blueHome}
+                yellowHome={yellowHome}
+                totalTurns={gameState.turnNumber}
+                stats={matchStats}
+                onRematch={handleRematch}
+                onHome={handleBackHome}
+              />
+            )}
+          </AnimatePresence>
+        </div>
+      </div>
+    </MotionConfig>
+  );
+}
