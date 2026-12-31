@@ -364,7 +364,7 @@ export function App() {
     (color: PlayerColor, tokenId: TokenId, position: number, kind: BoardEffect['kind']) => {
       const coord = getTokenCoord(color, tokenId, position);
       const id = fxSeqRef.current++;
-      const fxColor = color === 'blue' ? '#1E73E8' : '#E8A900';
+      const fxColor = color === 'blue' ? '#1D5BBF' : '#D99B16';
       setBoardEffects((prev) => [...prev.slice(-6), { id, row: coord.row, col: coord.col, kind, color: fxColor }]);
       schedule(() => {
         setBoardEffects((prev) => prev.filter((item) => item.id !== id));
@@ -1820,8 +1820,8 @@ export function App() {
                   )}
                 </AnimatePresence>
 
-                {/* 2. Opponent Card — compact, top-right above board */}
-                <div className="corner-row top-right">
+                {/* 2. Opponent Card — compact, tightly placed right below the top bar (mt-1.5) */}
+                <div className="corner-row top-right opponent-tight-row">
                   <div
                     className={`player-chip compact mirrored ${
                       gameState.currentTurn === opponentColor ? `active-${opponentColor}` : ''
@@ -1856,8 +1856,8 @@ export function App() {
                   </div>
                 </div>
 
-                {/* 3. Enlarged Classic 4-Colour Ludo Board (97vw, max 490px, always rotated viewer bottom-left!) */}
-                <div className="board-wrap">
+                {/* 3. Handcrafted Ludo Board (w-[97vw] max-w-[500px], shifted upward into upper-center sweet spot) */}
+                <div className="board-wrap board-wrap-upper">
                   <Board2D
                     tokens={gameState.tokens}
                     displayOverrides={displayOverrides}
@@ -1910,13 +1910,14 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* Dead-Center: Raised Circular Pedestal + Glowing 3D Dice + Turn Pill */}
+                  {/* Dead-Center: Raised Circular Pedestal + True Isometric 3D Cube Dice + Turn Pill */}
                   <div className="dock-zone dock-center">
                     <Dice3D
                       value={displayDice}
                       rollTrigger={rollTrigger}
                       rolling={isRolling}
                       canRoll={canRoll}
+                      isMyTurn={isMyTurn}
                       currentTurn={gameState.currentTurn}
                       sixGlow={sixGlowPlayer !== null}
                       onRoll={handleRollDice}
