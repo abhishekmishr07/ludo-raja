@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import {
   GameRuleError,
-  getSmartDiceRoll,
   isValidDiceValue,
+  rollSmartDice,
   type DiceValue,
   type GameState,
   type PlayerColor,
 } from '../src/game/index.ts';
+
+export interface ServerPlayerDiceTracking {
+  readonly rollsWithoutSix: number;
+  readonly consecutiveSixes: number;
+}
 
 /**
  * Generates a single cryptographically secure, uniformly distributed dice value (1..6).
@@ -23,26 +28,46 @@ export function rollFairDice(): DiceValue {
   return value;
 }
 
-/** High-resolution CSPRNG uniform random float in `[0, 1)`. */
-function cryptoUnitRandom(): number {
-  return crypto.randomInt(0, 0x10000000) / 0x10000000;
+/** CSPRNG integer in `[0, maxExclusive)` backed by Node `crypto.randomInt`. */
+function cryptoRandomInt(maxExclusive: number): number {
+  if (!Number.isInteger(maxExclusive) || maxExclusive <= 1) {
+    return 0;
+  }
+  return crypto.randomInt(0, maxExclusive);
 }
 
 /**
- * Generates a server-authoritative dynamic weighted dice roll ("Ludo King" style):
- * - Pity timer (4+ turns without a 6, or all remaining tokens in base)
- * - Rubber-banding for lagging players
- * - Action / capture boost when 1–6 steps behind an opponent
+ * Generates a server-authoritative Context-Aware Weighted Dice roll ("Ludo King" style):
+ * - Gradual jailbreak ramp when all 4 tokens are in yard (safety-net 6 at 7+)
+ * - Mid-game drought relief at 4+ rolls without a 6 (safety-net 6 at 9+)
+ * - Anti-burn reduction on 3rd consecutive 6 (~11% chance)
+ * - Tactical boosts for captures, safe stars, home stretch finishes, danger escape & comeback
+ * - Final selection uses Node `crypto.randomInt` against cumulative integer weights
  */
-export function rollSmartServerDice(color: PlayerColor, gameState: GameState): DiceValue {
-  const value = getSmartDiceRoll(
+export function rollSmartServerDice(
+  color: PlayerColor,
+  gameState: GameState,
+  tracking?: ServerPlayerDiceTracking,
+): DiceValue {
+  const rollsWithoutSix =
+    tracking?.rollsWithoutSix ??
+    gameState.rollsWithoutSix?.[color] ??
+    gameState.turnsWithoutSix?.[color] ??
+    0;
+  const consecutiveSixes =
+    tracking?.consecutiveSixes ??
+    gameState.consecutiveSixesByPlayer?.[color] ??
+    (gameState.currentTurn === color ? gameState.consecutiveSixes : 0);
+
+  const value = rollSmartDice(
     {
       color,
       tokens: gameState.tokens[color],
-      turnsWithoutSix: gameState.turnsWithoutSix?.[color] ?? 0,
+      rollsWithoutSix,
+      consecutiveSixes,
     },
     gameState,
-    cryptoUnitRandom,
+    cryptoRandomInt,
   );
   if (!isValidDiceValue(value)) {
     throw new GameRuleError(

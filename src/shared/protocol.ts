@@ -27,6 +27,7 @@ export interface ChatMessage {
 export interface EmojiReactionEvent {
   readonly id: string;
   readonly senderColor: PlayerColor;
+  readonly senderName?: string;
   readonly emoji: string;
   readonly timestamp: number;
 }
@@ -88,5 +89,27 @@ export interface JoinRoomData {
   readonly rejoined?: boolean;
 }
 
-export const QUICK_EMOJIS = ['😂', '❤️', '🔥', '😭', '😮', '👏', '😎', '🙏'] as const;
+export const QUICK_EMOJIS = ['😂', '🔥', '😱', '😭', '👏', '😎', '❤️', '🙏'] as const;
 export type QuickEmoji = (typeof QUICK_EMOJIS)[number];
+
+/** Compact 1-tap reaction bar emojis shown beside the local player card. */
+export const QUICK_BAR_EMOJIS = ['😂', '🔥', '😱', '😭', '👏', '😎'] as const;
+
+export interface QuickChatPhrase {
+  readonly icon: string;
+  readonly label: string;
+  readonly text: string;
+}
+
+/** 1-tap Hinglish & English Ludo banter phrases inside ChatDrawer. */
+export const QUICK_CHAT_PHRASES: readonly QuickChatPhrase[] = [
+  { icon: '⚡', label: 'Jaldi chal bhai!', text: '⚡ Jaldi chal bhai!' },
+  { icon: '😅', label: 'Bach gaya!', text: '😅 Bach gaya!' },
+  { icon: '🎲', label: '6 de de yaar!', text: '🎲 6 de de yaar!' },
+  { icon: '😱', label: 'Kya kismat hai!', text: '😱 Kya kismat hai!' },
+  { icon: '🔥', label: 'Aaj toh gaya tu!', text: '🔥 Aaj toh gaya tu!' },
+  { icon: '🤝', label: 'Well played!', text: '🤝 Well played!' },
+] as const;
+
+/** Shared client/server anti-spam cooldown window (ms) for quick emojis & chat. */
+export const SOCIAL_COOLDOWN_MS = 1500;

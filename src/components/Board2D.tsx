@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   BOARD_SIZE,
@@ -14,6 +15,7 @@ import {
   type TokenId,
   type TokenState,
 } from '../game';
+import { soundFx } from '../utils/sounds';
 
 export interface BoardEffect {
   id: number;
@@ -36,12 +38,15 @@ interface Board2DProps {
   hoppingKey: string | null;
   /** Increments on every single tile step so the parabolic hop animation restarts cleanly each box! */
   hopSeq?: number;
+  /** Zero-based step index (0..6) of the active hop for ascending pentatonic step foley. */
+  hopStepIndex?: number;
   slidingBackKeys: ReadonlySet<string>;
   shake: boolean;
   effects: readonly BoardEffect[];
   onTokenClick: (tokenId: TokenId) => void;
 }
 
+export const TOKEN_STEP_DURATION_MS = 152;
 const CELL_PCT = 100 / BOARD_SIZE;
 
 /**
@@ -81,22 +86,22 @@ function getStackOffset(index: number, total: number): { dx: number; dy: number;
   if (total <= 1) return { dx: 0, dy: 0, scale: 1 };
   if (total === 2) {
     const offsets = [
-      { dx: -1.55, dy: 0 },
-      { dx: 1.55, dy: 0 },
+      { dx: -1.65, dy: 0 },
+      { dx: 1.65, dy: 0 },
     ];
-    return { ...offsets[index]!, scale: 0.8 };
+    return { ...offsets[index]!, scale: 0.7 };
   }
   if (total === 3) {
     const offsets = [
       { dx: 0, dy: -1.5 },
-      { dx: -1.55, dy: 0.8 },
-      { dx: 1.55, dy: 0.8 },
+      { dx: -1.65, dy: 0.85 },
+      { dx: 1.65, dy: 0.85 },
     ];
-    return { ...offsets[index]!, scale: 0.72 };
+    return { ...offsets[index]!, scale: 0.66 };
   }
-  const col = index % 2 === 0 ? -1.45 : 1.45;
-  const row = index < 2 ? -1.25 : 1.15;
-  return { dx: col, dy: row, scale: 0.66 };
+  const col = index % 2 === 0 ? -1.55 : 1.55;
+  const row = index < 2 ? -1.3 : 1.2;
+  return { dx: col, dy: row, scale: 0.62 };
 }
 
 function getFinishedCoord(color: PlayerColor, tokenId: TokenId, viewerColor: PlayerColor): GridCoord {
@@ -191,11 +196,40 @@ export function Board2D({
   canMove,
   hoppingKey,
   hopSeq = 0,
+  hopStepIndex = 0,
   slidingBackKeys,
   shake,
   effects,
   onTokenClick,
 }: Board2DProps) {
+  const lastStepKeyRef = useRef<string | null>(null);
+  const stepTimersRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const timers = stepTimersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hoppingKey) {
+      lastStepKeyRef.current = null;
+      return;
+    }
+    const stepKey = `${hoppingKey}:${hopSeq}`;
+    if (lastStepKeyRef.current === stepKey) return;
+    lastStepKeyRef.current = stepKey;
+
+    const clampedIdx = Math.max(0, Math.min(6, hopStepIndex));
+    const timerId = window.setTimeout(() => {
+      stepTimersRef.current.delete(timerId);
+      soundFx.playMove(clampedIdx);
+    }, Math.max(0, TOKEN_STEP_DURATION_MS - 10));
+    stepTimersRef.current.add(timerId);
+  }, [hoppingKey, hopSeq, hopStepIndex]);
+
   const validSet = new Set(validMoves);
   const captureSet = new Set(captureTokenIds);
   const opponentColor: PlayerColor = viewerColor === 'blue' ? 'yellow' : 'blue';
@@ -477,12 +511,13 @@ export function Board2D({
             const slot = stackLookup.get(token.key) ?? { dx: 0, dy: 0, scale: 1, idx: 0 };
             const { dx, dy, scale } =
               token.displayPos === HOME_POSITION
-                ? { dx: 0, dy: 0, scale: 0.78 }
+                ? { dx: 0, dy: 0, scale: 0.74 }
                 : slot;
 
             const leftPct = (token.viewCoord.col + 0.5) * CELL_PCT + dx;
             const topPct = (token.viewCoord.row + 0.5) * CELL_PCT + dy;
             const zIndex = isHopping || isSlidingBack ? 60 : isAttacker ? 52 + slot.idx : isMovable ? 44 + slot.idx : 14 + slot.idx;
+            const stepDurationSec = TOKEN_STEP_DURATION_MS / 1000;
 
             return (
               <button
@@ -494,8 +529,8 @@ export function Board2D({
                 style={{
                   left: `${leftPct}%`,
                   top: `${topPct}%`,
-                  width: `${6.8 * scale}%`,
-                  height: `${8.5 * scale}%`,
+                  width: `${7.7 * scale}%`,
+                  height: `${9.65 * scale}%`,
                   zIndex,
                 }}
                 aria-label={`${token.color} goti ${token.id + 1}${isAttacker ? ' (can capture!)' : isMovable ? ' (tap to move)' : ''}`}
@@ -505,15 +540,36 @@ export function Board2D({
                     isAttacker ? 'attacker-ring' : isMovable ? `movable-${token.color}` : ''
                   }`}
                 />
+                {isHopping ? (
+                  <motion.span
+                    key={`${token.key}-shadow-${hopSeq}`}
+                    className="pin-shadow"
+                    initial={{ scale: 1, opacity: 0.3 }}
+                    animate={{ scale: [1, 1.38, 1], opacity: [0.3, 0.16, 0.38] }}
+                    transition={{ duration: stepDurationSec, ease: 'easeInOut', times: [0, 0.5, 1] }}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <span className="pin-shadow" aria-hidden="true" />
+                )}
                 {isProtectedOnTrack && !isAttacker && (
                   <span className="pin-shield-dot" title="Safe cell — protected" aria-hidden="true" />
                 )}
-                <span
-                  key={isHopping ? `${token.key}-hop-${hopSeq}` : token.key}
-                  className="pin-body-wrap"
-                >
-                  <TeardropPinGoti color={token.color} />
-                </span>
+                {isHopping ? (
+                  <motion.span
+                    key={`${token.key}-hop-${hopSeq}`}
+                    className="pin-body-wrap"
+                    initial={{ y: 0, scale: 1 }}
+                    animate={{ y: [0, -14, 0], scale: [1, 1.28, 1] }}
+                    transition={{ duration: stepDurationSec, ease: 'easeInOut', times: [0, 0.5, 1] }}
+                  >
+                    <TeardropPinGoti color={token.color} />
+                  </motion.span>
+                ) : (
+                  <span key={token.key} className="pin-body-wrap">
+                    <TeardropPinGoti color={token.color} />
+                  </span>
+                )}
               </button>
             );
           })}

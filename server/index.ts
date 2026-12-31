@@ -22,15 +22,16 @@ import {
   type TokenId,
 } from '../src/game/index.ts';
 import { rollSmartServerDice } from './dice.ts';
-import type {
-  AckResult,
-  ChatMessage,
-  DiceRollPayload,
-  EmojiReactionEvent,
-  GotiMovePayload,
-  JoinRoomData,
-  PlayerInfo,
-  RoomSnapshot,
+import {
+  SOCIAL_COOLDOWN_MS,
+  type AckResult,
+  type ChatMessage,
+  type DiceRollPayload,
+  type EmojiReactionEvent,
+  type GotiMovePayload,
+  type JoinRoomData,
+  type PlayerInfo,
+  type RoomSnapshot,
 } from '../src/shared/protocol.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -54,8 +55,11 @@ interface RoomRecord {
   };
   config: GameConfig;
   game: GameState;
+  rollsWithoutSix: Record<PlayerColor, number>;
+  consecutiveSixes: Record<PlayerColor, number>;
   stats: MatchStats;
   messages: ChatMessage[];
+  lastSocialAt: Record<PlayerColor, number>;
   processedEventIds: string[];
   createdAt: number;
   updatedAt: number;
@@ -70,12 +74,34 @@ interface SocketMeta {
 const rooms = new Map<string, RoomRecord>();
 const socketMeta = new WeakMap<Socket, SocketMeta>();
 
+function isSocialRateLimited(room: RoomRecord, color: PlayerColor, now: number): boolean {
+  const lastAt = room.lastSocialAt[color] ?? 0;
+  if (now - lastAt < SOCIAL_COOLDOWN_MS) {
+    return true;
+  }
+  room.lastSocialAt[color] = now;
+  return false;
+}
+
 function createEmptyStats(now: number): MatchStats {
   return {
     startedAt: now,
     endedAt: null,
     blue: { rolls: 0, sixes: 0, captures: 0, completed: 0 },
     yellow: { rolls: 0, sixes: 0, captures: 0, completed: 0 },
+  };
+}
+
+function syncRoomDiceTracking(room: RoomRecord): void {
+  const noSix = room.game.rollsWithoutSix ?? room.game.turnsWithoutSix ?? { blue: 0, yellow: 0 };
+  const byPlayer = room.game.consecutiveSixesByPlayer;
+  room.rollsWithoutSix = {
+    blue: noSix.blue,
+    yellow: noSix.yellow,
+  };
+  room.consecutiveSixes = {
+    blue: byPlayer?.blue ?? (room.game.currentTurn === 'blue' ? room.game.consecutiveSixes : 0),
+    yellow: byPlayer?.yellow ?? (room.game.currentTurn === 'yellow' ? room.game.consecutiveSixes : 0),
   };
 }
 
@@ -217,9 +243,15 @@ setInterval(() => {
     const color = room.game.currentTurn;
     try {
       const rolledVal =
-        room.game.phase === 'rolling' ? rollSmartServerDice(color, room.game) : undefined;
+        room.game.phase === 'rolling'
+          ? rollSmartServerDice(color, room.game, {
+              rollsWithoutSix: room.rollsWithoutSix[color],
+              consecutiveSixes: room.consecutiveSixes[color],
+            })
+          : undefined;
       const timeoutRes = handleTimeout(room.game, rolledVal, { now });
       room.game = timeoutRes.state;
+      syncRoomDiceTracking(room);
       room.updatedAt = now;
 
       if (timeoutRes.rollResult && rolledVal !== undefined) {
@@ -375,8 +407,11 @@ io.on('connection', (socket) => {
         },
         config,
         game: createInitialGame({ startingPlayer: 'blue', now, status: 'waiting', config }),
+        rollsWithoutSix: { blue: 0, yellow: 0 },
+        consecutiveSixes: { blue: 0, yellow: 0 },
         stats: createEmptyStats(now),
         messages: [],
+        lastSocialAt: { blue: 0, yellow: 0 },
         processedEventIds: [],
         createdAt: now,
         updatedAt: now,
@@ -488,6 +523,7 @@ io.on('connection', (socket) => {
         status: 'playing',
         config: room.config,
       });
+      syncRoomDiceTracking(room);
       room.stats = createEmptyStats(now);
       room.updatedAt = now;
 
@@ -568,7 +604,10 @@ io.on('connection', (socket) => {
 
       try {
         const now = Date.now();
-        const diceValue = rollSmartServerDice(color, room.game);
+        const diceValue = rollSmartServerDice(color, room.game, {
+          rollsWithoutSix: room.rollsWithoutSix[color],
+          consecutiveSixes: room.consecutiveSixes[color],
+        });
         const result = rollDice(room.game, diceValue, { now, autoPlaySingleMove: true });
 
         if (!isValidDiceValue(result.diceValue) || result.diceValue !== diceValue || result.state.diceValue !== diceValue) {
@@ -576,6 +615,7 @@ io.on('connection', (socket) => {
         }
 
         room.game = result.state;
+        syncRoomDiceTracking(room);
         room.updatedAt = now;
 
         // Update authoritative roll stats
@@ -684,6 +724,7 @@ io.on('connection', (socket) => {
           player: color,
         });
         room.game = result.state;
+        syncRoomDiceTracking(room);
         room.updatedAt = now;
 
         const pStats = room.stats[color];
@@ -739,12 +780,18 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const now = Date.now();
+    if (isSocialRateLimited(ctx.room, ctx.color, now)) {
+      ack?.({ ok: false, error: 'Slow down! Please wait a moment.' });
+      return;
+    }
+
     const message: ChatMessage = {
       id: generateId('msg'),
       senderColor: ctx.color,
       senderName: ctx.player.name,
       text,
-      timestamp: Date.now(),
+      timestamp: now,
     };
 
     ctx.room.messages = [...ctx.room.messages.slice(-(MAX_CHAT_HISTORY - 1)), message];
@@ -753,22 +800,36 @@ io.on('connection', (socket) => {
     ack?.({ ok: true });
   });
 
-  socket.on('emojiReaction', (payload: { emoji?: string }) => {
+  socket.on('emojiReaction', (payload: { emoji?: string }, ack?: (res: AckResult) => void) => {
     const ctx = getValidatedRoomAndPlayer(socket);
-    if (!ctx) return;
+    if (!ctx) {
+      ack?.({ ok: false, error: 'Not in a room.' });
+      return;
+    }
 
     const emoji = typeof payload?.emoji === 'string' ? payload.emoji.slice(0, 8) : '';
-    if (!emoji) return;
+    if (!emoji) {
+      ack?.({ ok: false, error: 'Empty emoji.' });
+      return;
+    }
+
+    const now = Date.now();
+    if (isSocialRateLimited(ctx.room, ctx.color, now)) {
+      ack?.({ ok: false, error: 'Slow down! Please wait a moment.' });
+      return;
+    }
 
     const evt: EmojiReactionEvent = {
       id: generateId('emj'),
       senderColor: ctx.color,
+      senderName: ctx.player.name,
       emoji,
-      timestamp: Date.now(),
+      timestamp: now,
     };
 
     ctx.room.updatedAt = evt.timestamp;
     io.to(ctx.room.code).emit('emojiReaction', evt);
+    ack?.({ ok: true });
   });
 
   socket.on('rematch', (ack?: (res: AckResult<RoomSnapshot>) => void) => {
@@ -787,6 +848,7 @@ io.on('connection', (socket) => {
     const now = Date.now();
     room.status = 'playing';
     room.game = resetForRematch(room.game.winner, { now, config: room.config });
+    syncRoomDiceTracking(room);
     room.stats = createEmptyStats(now);
     room.processedEventIds = [];
     room.updatedAt = now;

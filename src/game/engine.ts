@@ -74,6 +74,8 @@ export function createInitialGame(options?: {
     currentTurn: startingPlayer,
     diceValue: null,
     consecutiveSixes: 0,
+    consecutiveSixesByPlayer: { blue: 0, yellow: 0 },
+    rollsWithoutSix: { blue: 0, yellow: 0 },
     turnsWithoutSix: { blue: 0, yellow: 0 },
     validMoves: [],
     tokens: {
@@ -239,11 +241,17 @@ export function rollDice(
   const player = state.currentTurn;
   const nextPlayer = getOpponent(player);
   const newConsecutiveSixes = diceValue === 6 ? state.consecutiveSixes + 1 : 0;
-  const prevNoSix = state.turnsWithoutSix ?? { blue: 0, yellow: 0 };
-  const nextTurnsWithoutSix: Record<PlayerColor, number> = {
+  const prevNoSix = state.rollsWithoutSix ?? state.turnsWithoutSix ?? { blue: 0, yellow: 0 };
+  const nextRollsWithoutSix: Record<PlayerColor, number> = {
     blue: prevNoSix.blue,
     yellow: prevNoSix.yellow,
     [player]: diceValue === 6 ? 0 : prevNoSix[player] + 1,
+  };
+  const resetConsecutiveByPlayer: Record<PlayerColor, number> = { blue: 0, yellow: 0 };
+  const activeConsecutiveByPlayer: Record<PlayerColor, number> = {
+    blue: 0,
+    yellow: 0,
+    [player]: newConsecutiveSixes,
   };
 
   // Rule: Three 6s in a row — third is cancelled and turn passes
@@ -254,7 +262,9 @@ export function rollDice(
       currentTurn: nextPlayer,
       diceValue: 6,
       consecutiveSixes: 0,
-      turnsWithoutSix: nextTurnsWithoutSix,
+      consecutiveSixesByPlayer: resetConsecutiveByPlayer,
+      rollsWithoutSix: nextRollsWithoutSix,
+      turnsWithoutSix: nextRollsWithoutSix,
       validMoves: [],
       turnNumber: state.turnNumber + 1,
       turnExpiresAt: now + TURN_DURATION_MS,
@@ -290,7 +300,9 @@ export function rollDice(
       currentTurn: nextPlayer,
       diceValue,
       consecutiveSixes: 0,
-      turnsWithoutSix: nextTurnsWithoutSix,
+      consecutiveSixesByPlayer: resetConsecutiveByPlayer,
+      rollsWithoutSix: nextRollsWithoutSix,
+      turnsWithoutSix: nextRollsWithoutSix,
       validMoves: [],
       turnNumber: state.turnNumber + 1,
       turnExpiresAt: now + TURN_DURATION_MS,
@@ -321,7 +333,9 @@ export function rollDice(
     phase: 'moving',
     diceValue,
     consecutiveSixes: newConsecutiveSixes,
-    turnsWithoutSix: nextTurnsWithoutSix,
+    consecutiveSixesByPlayer: activeConsecutiveByPlayer,
+    rollsWithoutSix: nextRollsWithoutSix,
+    turnsWithoutSix: nextRollsWithoutSix,
     validMoves: validTokenIds,
     turnExpiresAt: now + TURN_DURATION_MS,
     lastEvent: {
@@ -433,6 +447,8 @@ export function applyMove(
       validMoves: [],
       winner: player,
       winReason: 'completed',
+      consecutiveSixes: 0,
+      consecutiveSixesByPlayer: { blue: 0, yellow: 0 },
       moveCount: state.moveCount + 1,
       lastEvent: {
         type: 'move',
@@ -461,6 +477,13 @@ export function applyMove(
 
   const nextPlayer = move.grantsExtraTurn ? player : opponentColor;
   const nextConsecutiveSixes = move.grantsExtraTurn ? state.consecutiveSixes : 0;
+  const nextConsecutiveByPlayer: Record<PlayerColor, number> = move.grantsExtraTurn
+    ? {
+        blue: 0,
+        yellow: 0,
+        [player]: nextConsecutiveSixes,
+      }
+    : { blue: 0, yellow: 0 };
 
   const nextState: GameState = {
     ...state,
@@ -468,6 +491,7 @@ export function applyMove(
     currentTurn: nextPlayer,
     diceValue: diceValue,
     consecutiveSixes: nextConsecutiveSixes,
+    consecutiveSixesByPlayer: nextConsecutiveByPlayer,
     validMoves: [],
     tokens: updatedTokens,
     turnNumber: state.turnNumber + 1,

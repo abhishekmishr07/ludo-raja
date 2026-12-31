@@ -14,16 +14,18 @@ import {
 import {
   BASE_POSITION,
   BOT_THINK_DELAY_MS,
+  LAST_TRACK_POSITION,
   TURN_DURATION_MS,
   applyMove,
   computeValidMoveOptions,
   createInitialGame,
   getFinishedCount,
   getRequiredHomeCount,
-  getSmartDiceRoll,
+  rollSmartDice,
   getStepPathPositions,
   getTokenCoord,
   handleTimeout,
+  isSafePosition,
   isValidDiceValue,
   pickBestBotMove,
   resetForRematch,
@@ -36,7 +38,9 @@ import {
   type TokenId,
 } from './game';
 import {
+  QUICK_BAR_EMOJIS,
   QUICK_EMOJIS,
+  SOCIAL_COOLDOWN_MS,
   type AckResult,
   type ChatMessage,
   type DiceRollPayload,
@@ -46,12 +50,12 @@ import {
   type RoomSnapshot,
 } from './shared/protocol';
 import { Logo } from './components/Logo';
-import { Board2D, type BoardEffect } from './components/Board2D';
+import { Board2D, TOKEN_STEP_DURATION_MS, type BoardEffect } from './components/Board2D';
 import { CaptureCelebration, type CaptureCelebrationInfo } from './components/CaptureCelebration';
 import { DICE_ROLL_DURATION_MS, Dice3D } from './components/Dice3D';
 import { ChatDrawer } from './components/ChatDrawer';
-import { ChatPopup } from './components/ChatPopup';
-import { EmojiOverlay, type FloatingEmojiItem } from './components/EmojiOverlay';
+import { CHAT_POPUP_DURATION_MS, ChatPopup } from './components/ChatPopup';
+import { EMOJI_BUBBLE_DURATION_MS, EmojiOverlay, type FloatingEmojiItem } from './components/EmojiOverlay';
 import { ResultModal } from './components/ResultModal';
 import { soundFx } from './utils/sounds';
 
@@ -78,11 +82,14 @@ function getOrCreateSessionId(): string {
 
 /** Dynamic weighted dice roll used in offline Demo & Bot modes (online uses server rollSmartServerDice). */
 function rollLocalSmartDice(color: PlayerColor, state: GameState): DiceValue {
-  return getSmartDiceRoll(
+  return rollSmartDice(
     {
       color,
       tokens: state.tokens[color],
-      turnsWithoutSix: state.turnsWithoutSix?.[color] ?? 0,
+      rollsWithoutSix: state.rollsWithoutSix?.[color] ?? state.turnsWithoutSix?.[color] ?? 0,
+      consecutiveSixes:
+        state.consecutiveSixesByPlayer?.[color] ??
+        (state.currentTurn === color ? state.consecutiveSixes : 0),
     },
     state,
   );
@@ -171,9 +178,10 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [unreadChat, setUnreadChat] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
-  const [popupMsg, setPopupMsg] = useState<ChatMessage | null>(null);
+  const [popupMsgs, setPopupMsgs] = useState<ChatMessage[]>([]);
   const [emojiTrayOpen, setEmojiTrayOpen] = useState(false);
   const [floatingEmojis, setFloatingEmojis] = useState<FloatingEmojiItem[]>([]);
+  const [socialCooldownProgress, setSocialCooldownProgress] = useState(0);
   const [confirmLeaveOpen, setConfirmLeaveOpen] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState<number>(TURN_DURATION_MS / 1000);
 
@@ -184,6 +192,7 @@ export function App() {
   const [displayOverrides, setDisplayOverrides] = useState<Record<string, number>>({});
   const [hoppingKey, setHoppingKey] = useState<string | null>(null);
   const [hopSeq, setHopSeq] = useState(0);
+  const [hopStepIndex, setHopStepIndex] = useState(0);
   const [slidingBackKeys, setSlidingBackKeys] = useState<Set<string>>(new Set());
   const [boardShake, setBoardShake] = useState(false);
   const [boardEffects, setBoardEffects] = useState<BoardEffect[]>([]);
@@ -198,7 +207,9 @@ export function App() {
 
   const socketRef = useRef<Socket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
-  const popupTimerRef = useRef<number | null>(null);
+  const popupTimersRef = useRef<Map<string, number>>(new Map());
+  const socialCooldownEndAtRef = useRef<number>(0);
+  const socialCooldownRafRef = useRef<number | null>(null);
   const sessionIdRef = useRef<string>(getOrCreateSessionId());
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -265,23 +276,65 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), duration);
   }, []);
 
-  const showChatPopup = useCallback((msg: ChatMessage) => {
-    setPopupMsg(msg);
-    if (popupTimerRef.current !== null) window.clearTimeout(popupTimerRef.current);
-    popupTimerRef.current = window.setTimeout(() => {
-      setPopupMsg((prev) => (prev?.id === msg.id ? null : prev));
-    }, 4500);
+  const triggerBubbleFeedback = useCallback(() => {
+    if (!mutedRef.current) soundFx.bubblePop();
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(20);
+      }
+    } catch {
+      // Ignore vibration API restrictions
+    }
   }, []);
 
+  const startSocialCooldown = useCallback(() => {
+    const endAt = Date.now() + SOCIAL_COOLDOWN_MS;
+    socialCooldownEndAtRef.current = endAt;
+    setSocialCooldownProgress(1);
+    if (socialCooldownRafRef.current !== null) {
+      window.cancelAnimationFrame(socialCooldownRafRef.current);
+    }
+    const tick = () => {
+      const remaining = Math.max(0, endAt - Date.now());
+      const progress = remaining / SOCIAL_COOLDOWN_MS;
+      setSocialCooldownProgress(progress);
+      if (remaining > 0) {
+        socialCooldownRafRef.current = window.requestAnimationFrame(tick);
+      } else {
+        socialCooldownRafRef.current = null;
+      }
+    };
+    socialCooldownRafRef.current = window.requestAnimationFrame(tick);
+  }, []);
+
+  const showChatPopup = useCallback(
+    (msg: ChatMessage) => {
+      setPopupMsgs((prev) => [...prev.filter((m) => m.id !== msg.id), msg].slice(-2));
+      triggerBubbleFeedback();
+      const prevTimer = popupTimersRef.current.get(msg.id);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      const timerId = window.setTimeout(() => {
+        popupTimersRef.current.delete(msg.id);
+        setPopupMsgs((prev) => prev.filter((item) => item.id !== msg.id));
+      }, CHAT_POPUP_DURATION_MS);
+      popupTimersRef.current.set(msg.id, timerId);
+    },
+    [triggerBubbleFeedback],
+  );
+
   const spawnEmoji = useCallback(
-    (id: string, emoji: string) => {
-      const xPct = 14 + Math.random() * 68;
-      setFloatingEmojis((prev) => [...prev.slice(-10), { id, emoji, xPct }]);
+    (id: string, emoji: string, senderColor: PlayerColor, senderName: string) => {
+      const xShift = Math.round((Math.random() - 0.5) * 44);
+      setFloatingEmojis((prev) => [
+        ...prev.slice(-6),
+        { id, emoji, senderColor, senderName, xShift },
+      ]);
+      triggerBubbleFeedback();
       schedule(() => {
         setFloatingEmojis((prev) => prev.filter((item) => item.id !== id));
-      }, 1600);
+      }, EMOJI_BUBBLE_DURATION_MS + 140);
     },
-    [schedule],
+    [schedule, triggerBubbleFeedback],
   );
 
   const triggerSixGlow = useCallback(
@@ -340,20 +393,37 @@ export function App() {
 
       let idx = 0;
       const stepNext = () => {
+        // Trigger safe-star ripple (and chime on final landing) right as the previous step lands
+        if (idx > 0) {
+          const landedIdx = idx - 1;
+          const landedPos = steps[landedIdx]!;
+          const isFinalLanding = idx === steps.length;
+          if (
+            landedPos >= 0 &&
+            landedPos <= LAST_TRACK_POSITION &&
+            isSafePosition(color, landedPos) &&
+            !(isFinalLanding && captured.length > 0)
+          ) {
+            spawnBoardFx(color, tokenId, landedPos, 'ripple');
+            if (isFinalLanding && !reachesHome && from !== BASE_POSITION) {
+              soundFx.playSafe();
+            }
+          }
+        }
+
         if (idx < steps.length) {
           const pos = steps[idx]!;
           setDisplayOverrides({ [tokenKey]: pos });
           setHoppingKey(tokenKey);
+          setHopStepIndex(idx);
           setHopSeq((s) => s + 1);
-          spawnBoardFx(color, tokenId, pos, 'ripple');
-          soundFx.stepTick(idx);
           idx += 1;
-          schedule(stepNext, 135);
+          schedule(stepNext, TOKEN_STEP_DURATION_MS);
           return;
         }
 
         if (captured.length > 0) {
-          soundFx.capturePop();
+          soundFx.playCapture();
           setBoardShake(true);
           spawnBoardFx(color, tokenId, to, 'capture');
           const celebId = celebSeqRef.current++;
@@ -386,7 +456,7 @@ export function App() {
               if ((playModeRef.current === 'online' || playModeRef.current === 'bot') && nextState.winner !== myColorRef.current) {
                 soundFx.defeatSting();
               } else {
-                soundFx.winFanfare();
+                soundFx.playWin();
               }
             }
           }, 360);
@@ -394,7 +464,7 @@ export function App() {
         }
 
         if (reachesHome) {
-          soundFx.homeChime();
+          soundFx.playHome();
           spawnBoardFx(color, tokenId, to, 'home');
           if (!gameWon) showToast('Home! Bonus turn', 1400);
         } else if (grantsExtraTurn && nextState.lastEvent?.type === 'move' && nextState.lastEvent.diceValue === 6) {
@@ -415,7 +485,7 @@ export function App() {
             if ((playModeRef.current === 'online' || playModeRef.current === 'bot') && nextState.winner !== myColorRef.current) {
               soundFx.defeatSting();
             } else {
-              soundFx.winFanfare();
+              soundFx.playWin();
             }
           }
         }, 120);
@@ -433,6 +503,26 @@ export function App() {
   useEffect(() => {
     soundFx.setVolume(volume);
   }, [volume]);
+
+  // Gentle soft double-tap marimba nudge when the turn switches to the local player
+  const prevTurnRef = useRef<PlayerColor | null>(null);
+  useEffect(() => {
+    if (view !== 'game' || gameState.status !== 'playing') {
+      prevTurnRef.current = null;
+      return;
+    }
+    const prevTurn = prevTurnRef.current;
+    prevTurnRef.current = gameState.currentTurn;
+    if (
+      prevTurn !== null &&
+      prevTurn !== gameState.currentTurn &&
+      (playMode === 'online' || playMode === 'bot') &&
+      gameState.currentTurn === myColor &&
+      gameState.phase === 'rolling'
+    ) {
+      soundFx.playTurnAlert();
+    }
+  }, [view, gameState.status, gameState.currentTurn, gameState.phase, playMode, myColor]);
 
   useEffect(() => {
     try {
@@ -458,13 +548,13 @@ export function App() {
       setDisplayDice(payload.diceValue);
       setRollTrigger((n) => n + 1);
       if (payload.stats) setMatchStats(payload.stats);
-      soundFx.diceRattle(payload.eventId);
+      soundFx.playDiceRoll(payload.eventId);
 
       schedule(() => {
         isRollingRef.current = false;
         setIsRolling(false);
         if (payload.tripleSixCancelled) {
-          soundFx.tripleCancel();
+          soundFx.playError();
           setGameState(payload.nextState);
           showToast('Three 6s — turn passed', 1700, true);
           lockRef.current = false;
@@ -602,7 +692,7 @@ export function App() {
         playModeRef.current === 'online' &&
         (viewRef.current === 'game' || viewRef.current === 'create_lobby')
       ) {
-        soundFx.disconnectWarn();
+        soundFx.playError();
         reconnectTimerRef.current = window.setTimeout(() => setReconnecting(true), 1500);
       }
     });
@@ -638,18 +728,16 @@ export function App() {
     socket.on('chatMessage', (msg: ChatMessage) => {
       if (playModeRef.current !== 'online') return;
       setMessages((prev) => [...prev.slice(-59), msg]);
-      if (!chatOpenRef.current) {
-        showChatPopup(msg);
-        if (msg.senderColor !== myColorRef.current) {
-          setUnreadChat(true);
-          if (!mutedRef.current) soundFx.chatPing();
-        }
+      showChatPopup(msg);
+      if (!chatOpenRef.current && msg.senderColor !== myColorRef.current) {
+        setUnreadChat(true);
       }
     });
 
     socket.on('emojiReaction', (evt: EmojiReactionEvent) => {
       if (playModeRef.current !== 'online') return;
-      spawnEmoji(evt.id, evt.emoji);
+      const fallbackName = playersRef.current[evt.senderColor]?.name ?? evt.senderColor;
+      spawnEmoji(evt.id, evt.emoji, evt.senderColor, evt.senderName ?? fallbackName);
     });
 
     socket.on('rematch', (snapshot: RoomSnapshot) => {
@@ -676,7 +764,9 @@ export function App() {
 
     return () => {
       if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
-      if (popupTimerRef.current !== null) window.clearTimeout(popupTimerRef.current);
+      popupTimersRef.current.forEach((id) => window.clearTimeout(id));
+      popupTimersRef.current.clear();
+      if (socialCooldownRafRef.current !== null) window.cancelAnimationFrame(socialCooldownRafRef.current);
       clearScheduled();
       socket.disconnect();
     };
@@ -715,7 +805,7 @@ export function App() {
         if (res.data.snapshot.stats) setMatchStats(res.data.snapshot.stats);
         setMessages([]);
         setUnreadChat(false);
-        setPopupMsg(null);
+        setPopupMsgs([]);
         setCaptureCeleb(null);
         try {
           sessionStorage.setItem(LAST_ROOM_KEY, res.data.code);
@@ -777,7 +867,7 @@ export function App() {
         if (res.data.snapshot.game.diceValue) setDisplayDice(res.data.snapshot.game.diceValue);
         setMessages([...res.data.snapshot.messages]);
         setUnreadChat(false);
-        setPopupMsg(null);
+        setPopupMsgs([]);
         try {
           sessionStorage.setItem(LAST_ROOM_KEY, res.data.code);
         } catch {
@@ -824,7 +914,7 @@ export function App() {
     setCaptureCeleb(null);
     setMessages([]);
     setUnreadChat(false);
-    setPopupMsg(null);
+    setPopupMsgs([]);
     setDisplayDice(6);
     setToast(null);
     setReconnecting(false);
@@ -891,7 +981,7 @@ export function App() {
     setRollTrigger((n) => n + 1);
     isRollingRef.current = true;
     setIsRolling(true);
-    soundFx.diceRattle();
+    soundFx.playDiceRoll();
 
     schedule(() => {
       isRollingRef.current = false;
@@ -909,7 +999,7 @@ export function App() {
       }));
 
       if (res.tripleSixCancelled) {
-        soundFx.tripleCancel();
+        soundFx.playError();
         setGameState(res.state);
         showToast('Three 6s — turn passed', 1700, true);
         lockRef.current = false;
@@ -974,7 +1064,7 @@ export function App() {
       setRollTrigger((n) => n + 1);
       isRollingRef.current = true;
       setIsRolling(true);
-      soundFx.diceRattle();
+      soundFx.playDiceRoll();
       if (timedOut) showToast('Time up — auto rolled', 1200, true);
 
       schedule(() => {
@@ -1000,7 +1090,7 @@ export function App() {
           return;
         }
         if (rRes.tripleSixCancelled) {
-          soundFx.tripleCancel();
+          soundFx.playError();
           setGameState(rRes.state);
           showToast('Three 6s — turn passed', 1700, true);
           lockRef.current = false;
@@ -1203,12 +1293,21 @@ export function App() {
     );
   };
 
-  const handleSendChat = (text: string) => {
-    if (playMode === 'online') {
-      socketRef.current?.emit('chatMessage', { text });
-      return;
+  const handleSendChat = (text: string, isQuickPhrase = false): boolean => {
+    if (Date.now() < socialCooldownEndAtRef.current) {
+      return false;
     }
-    const senderColor = gameRef.current.currentTurn;
+    startSocialCooldown();
+    if (playMode === 'online') {
+      socketRef.current?.emit('chatMessage', { text }, (res: AckResult) => {
+        if (!res?.ok && res?.error) {
+          showToast(res.error, 1400, true);
+        }
+      });
+      if (isQuickPhrase) setChatOpen(false);
+      return true;
+    }
+    const senderColor: PlayerColor = playMode === 'demo' ? gameRef.current.currentTurn : myColor;
     const senderName = players[senderColor]?.name ?? senderColor;
     const msg: ChatMessage = {
       id: `demo_${Date.now()}_${Math.random()}`,
@@ -1218,17 +1317,29 @@ export function App() {
       timestamp: Date.now(),
     };
     setMessages((prev) => [...prev.slice(-59), msg]);
-    setChatOpen(false);
+    if (isQuickPhrase) setChatOpen(false);
     showChatPopup(msg);
+    return true;
   };
 
-  const handleSendEmoji = (emoji: string) => {
+  const handleSendEmoji = (emoji: string): boolean => {
+    if (Date.now() < socialCooldownEndAtRef.current) {
+      return false;
+    }
+    startSocialCooldown();
     setEmojiTrayOpen(false);
     if (playMode === 'online') {
-      socketRef.current?.emit('emojiReaction', { emoji });
-      return;
+      socketRef.current?.emit('emojiReaction', { emoji }, (res: AckResult) => {
+        if (!res?.ok && res?.error) {
+          showToast(res.error, 1400, true);
+        }
+      });
+      return true;
     }
-    spawnEmoji(`emj_${Date.now()}_${Math.random()}`, emoji);
+    const senderColor: PlayerColor = playMode === 'demo' ? gameRef.current.currentTurn : myColor;
+    const senderName = players[senderColor]?.name ?? senderColor;
+    spawnEmoji(`emj_${Date.now()}_${Math.random()}`, emoji, senderColor, senderName);
+    return true;
   };
 
   const handleRematch = () => {
@@ -1271,7 +1382,7 @@ export function App() {
     setIsRolling(false);
     setIsAnimating(false);
     setChatOpen(false);
-    setPopupMsg(null);
+    setPopupMsgs([]);
     setEmojiTrayOpen(false);
     setConfirmLeaveOpen(false);
     setSixGlowPlayer(null);
@@ -1345,19 +1456,6 @@ export function App() {
     <MotionConfig reducedMotion="user">
       <div className="viewport-stage">
         <div className="phone-frame">
-          <EmojiOverlay items={floatingEmojis} />
-
-          {view === 'game' && (
-            <ChatPopup
-              message={chatOpen ? null : popupMsg}
-              onTap={() => {
-                setPopupMsg(null);
-                setChatOpen(true);
-                setUnreadChat(false);
-              }}
-            />
-          )}
-
           <AnimatePresence mode="wait">
             {/* HOME — Exact user mockup with borderless 3D blended hero image */}
             {view === 'home' && (
@@ -1715,15 +1813,21 @@ export function App() {
                     canMove={canMove}
                     hoppingKey={hoppingKey}
                     hopSeq={hopSeq}
+                    hopStepIndex={hopStepIndex}
                     slidingBackKeys={slidingBackKeys}
                     shake={boardShake}
                     effects={boardEffects}
                     onTokenClick={handleTokenClick}
                   />
+                  <EmojiOverlay items={floatingEmojis} />
+                  <ChatPopup
+                    messages={chatOpen ? [] : popupMsgs}
+                    viewerColor={viewerColor}
+                  />
                 </div>
 
-                {/* 4. Your Card — adjacent to BOTTOM-LEFT own yard */}
-                <div className="corner-row bottom-left">
+                {/* 4. Your Card + 1-Tap Quick Reaction Bar */}
+                <div className="corner-row bottom-left with-quick-bar">
                   <div
                     className={`player-chip ${
                       gameState.currentTurn === viewerColor ? `active-${viewerColor}` : ''
@@ -1755,6 +1859,62 @@ export function App() {
                       )}
                     </div>
                   </div>
+
+                  {/* Floating 1-Tap Quick Reaction Bar */}
+                  <div
+                    className={`quick-reaction-bar ${socialCooldownProgress > 0 ? 'cooling' : ''}`}
+                    role="toolbar"
+                    aria-label="Quick reactions"
+                  >
+                    {socialCooldownProgress > 0 && (
+                      <span
+                        className="qr-cooldown-sweep"
+                        style={{ width: `${Math.round(socialCooldownProgress * 100)}%` }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    {QUICK_BAR_EMOJIS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        type="button"
+                        disabled={socialCooldownProgress > 0}
+                        className="qr-emoji-btn"
+                        onClick={() => handleSendEmoji(emoji)}
+                        aria-label={`React ${emoji}`}
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className={`qr-chat-btn ${chatOpen ? 'active' : ''}`}
+                      onClick={() => {
+                        setEmojiTrayOpen(false);
+                        setPopupMsgs([]);
+                        setChatOpen(true);
+                        setUnreadChat(false);
+                      }}
+                      aria-label="Open quick chat phrases"
+                    >
+                      {socialCooldownProgress > 0 && (
+                        <svg className="qr-cooldown-ring" viewBox="0 0 28 28" aria-hidden="true">
+                          <circle
+                            cx="14"
+                            cy="14"
+                            r="12"
+                            fill="none"
+                            stroke="rgba(240, 185, 77, 0.9)"
+                            strokeWidth="2.2"
+                            strokeDasharray={2 * Math.PI * 12}
+                            strokeDashoffset={2 * Math.PI * 12 * (1 - socialCooldownProgress)}
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      )}
+                      <span className="qr-chat-icon" aria-hidden="true">💬</span>
+                      {unreadChat && <span className="qr-unread-dot" aria-label="Unread message" />}
+                    </button>
+                  </div>
                 </div>
 
                 {/* 5. Bottom Action Dock: Round Chat | Larger Ivory 3D Dice | Round Emoji */}
@@ -1772,6 +1932,7 @@ export function App() {
                           <button
                             key={emoji}
                             type="button"
+                            disabled={socialCooldownProgress > 0}
                             className="emoji-pick"
                             onClick={() => handleSendEmoji(emoji)}
                             aria-label={`Send ${emoji}`}
@@ -1788,7 +1949,7 @@ export function App() {
                     className={`round-icon-btn ${chatOpen ? 'active' : ''}`}
                     onClick={() => {
                       setEmojiTrayOpen(false);
-                      setPopupMsg(null);
+                      setPopupMsgs([]);
                       setChatOpen(true);
                       setUnreadChat(false);
                     }}
@@ -1841,6 +2002,7 @@ export function App() {
                   open={chatOpen}
                   messages={messages}
                   myColor={playMode === 'demo' ? gameState.currentTurn : myColor}
+                  cooldownProgress={socialCooldownProgress}
                   onClose={() => setChatOpen(false)}
                   onSend={handleSendChat}
                 />

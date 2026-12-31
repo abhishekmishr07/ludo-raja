@@ -116,6 +116,8 @@ export interface GameState {
   readonly currentTurn: PlayerColor;
   readonly diceValue: DiceValue | null;
   readonly consecutiveSixes: number;
+  readonly consecutiveSixesByPlayer?: Readonly<Record<PlayerColor, number>>;
+  readonly rollsWithoutSix?: Readonly<Record<PlayerColor, number>>;
   readonly turnsWithoutSix?: Readonly<Record<PlayerColor, number>>;
   readonly validMoves: readonly TokenId[];
   readonly tokens: Readonly<Record<PlayerColor, PlayerTokens>>;

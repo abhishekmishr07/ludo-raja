@@ -47,101 +47,114 @@ function withPositions(
   };
 }
 
-describe('Dynamic Weighted Dice Algorithm (getSmartDiceRoll)', () => {
-  it('activates Pity Timer when 4+ turns pass without a 6 or all tokens are in base (40%-60%)', () => {
+describe('Context-Aware Weighted Dice Algorithm (getSmartDiceRoll)', () => {
+  it('applies gradual jailbreak boost when all 4 tokens are in yard and mid-game drought relief at 4+', () => {
     const start = createInitialGame({ now: 0 });
-    const allInBaseWeights = computeSmartDiceWeights(
-      { color: 'blue', tokens: start.tokens.blue, turnsWithoutSix: 0 },
+    const jailbreak0 = computeSmartDiceWeights(
+      { color: 'blue', tokens: start.tokens.blue, rollsWithoutSix: 0 },
       start,
     );
-    expect(allInBaseWeights.pityActive).toBe(true);
-    const totalBaseW = Object.values(allInBaseWeights.weights).reduce((a, b) => a + b, 0);
-    const baseSixProb = allInBaseWeights.weights[6] / totalBaseW;
-    expect(baseSixProb).toBeGreaterThanOrEqual(0.4);
-    expect(baseSixProb).toBeLessThanOrEqual(0.6);
+    expect(jailbreak0.jailbreakActive).toBe(true);
+    expect(jailbreak0.safetyNetActive).toBe(false);
+    expect(jailbreak0.weights[6]).toBe(150);
 
-    // Active on track with 5 turns without a 6
-    const midGame = withPositions(start, [12, -1, -1, -1], [10, -1, -1, -1]);
-    const pityWeights = computeSmartDiceWeights(
-      { color: 'blue', tokens: midGame.tokens.blue, turnsWithoutSix: 5 },
+    const jailbreak2 = computeSmartDiceWeights(
+      { color: 'blue', tokens: start.tokens.blue, rollsWithoutSix: 2 },
+      start,
+    );
+    expect(jailbreak2.weights[6]).toBe(340);
+
+    // Mid-game with Yellow safely far away (global 46) and 5 rolls without a 6
+    const midGame = withPositions(start, [10, -1, -1, -1], [20, -1, -1, -1]);
+    const droughtWeights = computeSmartDiceWeights(
+      { color: 'blue', tokens: midGame.tokens.blue, rollsWithoutSix: 5 },
       midGame,
     );
-    expect(pityWeights.pityActive).toBe(true);
-    const totalPityW = Object.values(pityWeights.weights).reduce((a, b) => a + b, 0);
-    const pitySixProb = pityWeights.weights[6] / totalPityW;
-    expect(pitySixProb).toBeGreaterThanOrEqual(0.4);
-    expect(pitySixProb).toBeLessThanOrEqual(0.6);
+    expect(droughtWeights.droughtReliefActive).toBe(true);
+    expect(droughtWeights.pityActive).toBe(true);
+    expect(droughtWeights.weights[6]).toBe(200);
+    const totalDroughtW = Object.values(droughtWeights.weights).reduce((a, b) => a + b, 0);
+    const droughtSixProb = droughtWeights.weights[6] / totalDroughtW;
+    expect(droughtSixProb).toBeCloseTo(200 / 700, 4);
 
-    // Empirical check across 10,000 pity rolls
+    // Empirical check across 10,000 mid-game drought rolls
     let sixCount = 0;
     const N = 10_000;
     for (let i = 0; i < N; i += 1) {
       const r = getSmartDiceRoll(
-        { color: 'blue', tokens: midGame.tokens.blue, turnsWithoutSix: 5 },
+        { color: 'blue', tokens: midGame.tokens.blue, rollsWithoutSix: 5 },
         midGame,
       );
       if (r === 6) sixCount += 1;
     }
     const empirical = sixCount / N;
-    expect(empirical).toBeGreaterThan(0.43);
-    expect(empirical).toBeLessThan(0.55);
+    expect(empirical).toBeGreaterThan(0.25);
+    expect(empirical).toBeLessThan(0.32);
   });
 
-  it('applies rubber-banding boost on 5 and 6 for lagging player', () => {
+  it('applies subtle comeback boost on 5 (+30) and 6 (+40) when trailing by 2+ finished tokens', () => {
     const state = withPositions(
       createInitialGame({ now: 0 }),
-      [4, -1, -1, -1],
-      [30, 20, -1, -1],
+      [10, -1, -1, -1],
+      [20, 56, 56, -1],
     );
     expect(calculatePlayerProgressScore(state.tokens.yellow)).toBeGreaterThan(
       calculatePlayerProgressScore(state.tokens.blue),
     );
     const weights = computeSmartDiceWeights(
-      { color: 'blue', tokens: state.tokens.blue, turnsWithoutSix: 0 },
+      { color: 'blue', tokens: state.tokens.blue, rollsWithoutSix: 0 },
       state,
     );
+    expect(weights.comebackActive).toBe(true);
     expect(weights.rubberBandActive).toBe(true);
-    expect(weights.weights[5]).toBeGreaterThan(weights.weights[2]);
-    expect(weights.weights[6]).toBeGreaterThan(weights.weights[5]);
+    expect(weights.weights[5]).toBe(130);
+    expect(weights.weights[6]).toBe(140);
   });
 
-  it('boosts exact capture roll weight when 1–6 steps behind an opponent', () => {
-    // Blue at 6 (global 6), Yellow at 36 (global (26+36)%52 = 10) -> Blue needs 4 to capture
+  it('boosts exact capture roll weight (+85) when 1–6 steps behind an unprotected opponent', () => {
+    // Blue at 10 (global 10), Yellow at 40 (global (26+40)%52 = 14) -> Blue needs 4 to capture
     const state = withPositions(
       createInitialGame({ now: 0 }),
-      [6, -1, -1, -1],
-      [36, -1, -1, -1],
+      [10, -1, -1, -1],
+      [40, -1, -1, -1],
     );
     const res = computeSmartDiceWeights(
-      { color: 'blue', tokens: state.tokens.blue, turnsWithoutSix: 0 },
+      { color: 'blue', tokens: state.tokens.blue, rollsWithoutSix: 0 },
       state,
     );
-    expect(res.captureNumbers).toContain(4);
-    expect(res.weights[4]).toBeGreaterThan(res.weights[2]);
+    expect(res.captureNumbers).toEqual([4]);
+    expect(res.weights[4]).toBe(185);
+    expect(res.weights[2]).toBe(100);
   });
 
-  it('tracks turnsWithoutSix across rolls and resets to 0 on rolling 6', () => {
-    let state = withPositions(createInitialGame({ now: 0 }), [5, -1, -1, -1], [5, -1, -1, -1]);
+  it('tracks rollsWithoutSix, turnsWithoutSix, and consecutiveSixesByPlayer across rolls and resets on 6', () => {
+    const state = withPositions(createInitialGame({ now: 0 }), [5, -1, -1, -1], [5, -1, -1, -1]);
     const r1 = rollDice(state, 2, { now: 10, autoPlaySingleMove: true });
+    expect(r1.state.rollsWithoutSix?.blue).toBe(1);
     expect(r1.state.turnsWithoutSix?.blue).toBe(1);
+    expect(r1.state.consecutiveSixesByPlayer?.blue).toBe(0);
     const r2 = rollDice(r1.state, 3, { now: 20, autoPlaySingleMove: true });
+    expect(r2.state.rollsWithoutSix?.yellow).toBe(1);
     expect(r2.state.turnsWithoutSix?.yellow).toBe(1);
     const r3 = rollDice(r2.state, 6, { now: 30 });
+    expect(r3.state.rollsWithoutSix?.blue).toBe(0);
     expect(r3.state.turnsWithoutSix?.blue).toBe(0);
+    expect(r3.state.consecutiveSixesByPlayer?.blue).toBe(1);
   });
 
-  it('does not boost 3rd consecutive 6 so triple-six rule remains authentic', () => {
+  it('reduces 3rd consecutive 6 weight to 65 (~11% chance) to avoid frequent triple-six burns', () => {
     const state = withPositions(
       createInitialGame({ now: 0 }),
       [10, -1, -1, -1],
-      [10, -1, -1, -1],
-      { consecutiveSixes: 2 },
+      [20, -1, -1, -1],
+      { consecutiveSixes: 2, consecutiveSixesByPlayer: { blue: 2, yellow: 0 } },
     );
     const res = computeSmartDiceWeights(
-      { color: 'blue', tokens: state.tokens.blue, turnsWithoutSix: 5 },
+      { color: 'blue', tokens: state.tokens.blue, rollsWithoutSix: 5, consecutiveSixes: 2 },
       state,
     );
-    expect(res.weights[6]).toBeLessThanOrEqual(8);
+    expect(res.antiBurnActive).toBe(true);
+    expect(res.weights[6]).toBe(65);
   });
 });
 

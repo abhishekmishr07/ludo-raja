@@ -1,20 +1,69 @@
-import { getOpponent } from './board';
-import { detectCaptureOpportunities } from './capture';
-import { BASE_POSITION, HOME_POSITION } from './constants';
+import { getOpponent, toGlobalTrackIndex } from './board';
+import {
+  detectCaptureOpportunities,
+  isBlockedByOpponentWall,
+  isTokenProtected,
+} from './capture';
+import {
+  BASE_POSITION,
+  HOME_POSITION,
+  HOME_STRETCH_END,
+  HOME_STRETCH_START,
+  LAST_TRACK_POSITION,
+  STAR_TRACK_INDEX_SET,
+  START_POSITION,
+  TRACK_LENGTH,
+} from './constants';
 import type { DiceValue, GameState, PlayerColor, PlayerTokens } from './types';
 
 export interface PlayerRollContext {
   readonly color: PlayerColor;
   readonly tokens: PlayerTokens;
-  readonly turnsWithoutSix: number;
+  readonly rollsWithoutSix?: number;
+  /** @deprecated Prefer `rollsWithoutSix`. Kept for backward compatibility. */
+  readonly turnsWithoutSix?: number;
+  readonly consecutiveSixes?: number;
+}
+
+export interface BoardContext {
+  readonly gotisInYard: number;
+  readonly gotisFinished: number;
+  readonly opponentFinished: number;
+  readonly captureDistances: readonly DiceValue[];
+  readonly safeStarDistances: readonly DiceValue[];
+  readonly homeEntryDistances: readonly DiceValue[];
+  readonly isInDanger: boolean;
 }
 
 export interface SmartDiceWeights {
   readonly weights: Record<DiceValue, number>;
+  readonly context: BoardContext;
+  readonly safetyNetActive: boolean;
+  readonly jailbreakActive: boolean;
+  readonly droughtReliefActive: boolean;
+  readonly antiBurnActive: boolean;
+  readonly comebackActive: boolean;
   readonly pityActive: boolean;
   readonly rubberBandActive: boolean;
   readonly captureNumbers: readonly DiceValue[];
 }
+
+export type DiceRandomIntFn = (maxExclusive: number) => number;
+
+export const BASE_DICE_WEIGHT = 100;
+export const JAILBREAK_SIX_BASE_WEIGHT = 150;
+export const JAILBREAK_SIX_PER_ROLL_WEIGHT = 95;
+export const JAILBREAK_SAFETY_NET_ROLLS = 7;
+export const MIDGAME_DROUGHT_THRESHOLD = 4;
+export const MIDGAME_DROUGHT_PER_ROLL_WEIGHT = 50;
+export const MIDGAME_SAFETY_NET_ROLLS = 9;
+export const ANTI_BURN_THIRD_SIX_WEIGHT = 65;
+export const CAPTURE_BOOST_WEIGHT = 85;
+export const SAFE_STAR_BOOST_WEIGHT = 65;
+export const HOME_ENTRY_BOOST_WEIGHT = 40;
+export const DANGER_ESCAPE_BOOST_WEIGHT = 25;
+export const COMEBACK_FIVE_BOOST_WEIGHT = 30;
+export const COMEBACK_SIX_BOOST_WEIGHT = 40;
 
 const FACES: readonly DiceValue[] = [1, 2, 3, 4, 5, 6];
 
@@ -32,127 +81,292 @@ export function calculatePlayerProgressScore(tokens: PlayerTokens): number {
   return score;
 }
 
-function defaultUnitRandom(): number {
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    const arr = new Uint32Array(1);
-    crypto.getRandomValues(arr);
-    return arr[0]! / 0x100000000;
+/**
+ * Unbiased CSPRNG integer in `[0, maxExclusive)` using Web Crypto `crypto.getRandomValues`
+ * with rejection sampling to avoid modulo bias.
+ */
+function defaultCryptoRandomInt(maxExclusive: number): number {
+  if (!Number.isInteger(maxExclusive) || maxExclusive <= 1) {
+    return 0;
   }
-  return Math.random();
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const uint32Range = 0x100000000;
+    const limit = uint32Range - (uint32Range % maxExclusive);
+    const arr = new Uint32Array(1);
+    let sample: number;
+    do {
+      crypto.getRandomValues(arr);
+      sample = arr[0]!;
+    } while (sample >= limit);
+    return sample % maxExclusive;
+  }
+  return Math.floor(Math.random() * maxExclusive);
 }
 
 /**
- * Computes dynamic weighted probabilities for the next roll while keeping
- * core Ludo rules intact (including 3-consecutive-6 cancellation).
- *
- * - Pity Timer: 4+ turns without a 6 OR all unfinished tokens trapped in base -> 6 boosted to 40%–60%
- * - Rubber-Banding: lagging player receives a gentle boost on 5 and 6 to keep matches close
- * - Action / Capture Boost: exact rolls (1–6) that capture an opponent token get boosted weight
+ * Inspects the active player's current board state to compute tactical context
+ * for weighted dice calculation.
+ */
+export function analyzeBoardContext(
+  color: PlayerColor,
+  gameState: GameState,
+  tokensOverride?: PlayerTokens,
+): BoardContext {
+  const tokens = tokensOverride ?? gameState.tokens[color];
+  const opponentColor = getOpponent(color);
+  const opponentTokens = gameState.tokens[opponentColor];
+
+  let gotisInYard = 0;
+  let gotisFinished = 0;
+  for (const token of tokens) {
+    if (token.position === BASE_POSITION) gotisInYard += 1;
+    else if (token.position === HOME_POSITION) gotisFinished += 1;
+  }
+
+  let opponentFinished = 0;
+  for (const token of opponentTokens) {
+    if (token.position === HOME_POSITION) opponentFinished += 1;
+  }
+
+  const effectiveState: GameState = tokensOverride
+    ? {
+        ...gameState,
+        tokens: {
+          ...gameState.tokens,
+          [color]: tokensOverride,
+        },
+      }
+    : gameState;
+
+  const captureDistances: DiceValue[] = [];
+  const safeStarSet = new Set<DiceValue>();
+  const homeEntrySet = new Set<DiceValue>();
+
+  for (const face of FACES) {
+    const captureReport = detectCaptureOpportunities(effectiveState, color, face, effectiveState.config);
+    if (captureReport.hasCapture) {
+      captureDistances.push(face);
+    }
+
+    for (const token of tokens) {
+      const pos = token.position;
+      if (pos >= START_POSITION && pos <= LAST_TRACK_POSITION) {
+        const dest = pos + face;
+        if (dest <= LAST_TRACK_POSITION) {
+          const destGlobal = toGlobalTrackIndex(color, dest);
+          if (
+            destGlobal !== null &&
+            STAR_TRACK_INDEX_SET.has(destGlobal) &&
+            !isBlockedByOpponentWall(effectiveState, color, pos, dest, effectiveState.config)
+          ) {
+            safeStarSet.add(face);
+          }
+        }
+      } else if (pos >= HOME_STRETCH_START && pos <= HOME_STRETCH_END) {
+        if (pos + face === HOME_POSITION) {
+          homeEntrySet.add(face);
+        }
+      }
+    }
+  }
+
+  const safeStarDistances = FACES.filter((face) => safeStarSet.has(face));
+  const homeEntryDistances = FACES.filter((face) => homeEntrySet.has(face));
+
+  let isInDanger = false;
+  for (const token of tokens) {
+    const pos = token.position;
+    if (pos < START_POSITION || pos > LAST_TRACK_POSITION) continue;
+    if (isTokenProtected(effectiveState, color, token.id, effectiveState.config).protected) continue;
+
+    const myGlobal = toGlobalTrackIndex(color, pos);
+    if (myGlobal === null) continue;
+
+    for (const oppToken of opponentTokens) {
+      if (oppToken.position < START_POSITION || oppToken.position > LAST_TRACK_POSITION) continue;
+      const oppGlobal = toGlobalTrackIndex(opponentColor, oppToken.position);
+      if (oppGlobal === null) continue;
+
+      const distance = (myGlobal - oppGlobal + TRACK_LENGTH) % TRACK_LENGTH;
+      if (distance >= 1 && distance <= 6) {
+        isInDanger = true;
+        break;
+      }
+    }
+    if (isInDanger) break;
+  }
+
+  return {
+    gotisInYard,
+    gotisFinished,
+    opponentFinished,
+    captureDistances,
+    safeStarDistances,
+    homeEntryDistances,
+    isInDanger,
+  };
+}
+
+/**
+ * Computes Context-Aware Weighted Dice probabilities inspired by Ludo King:
+ * - Base weight: 100 for faces 1–6
+ * - Gradual Jailbreak Boost (`gotisInYard === 4`): `weights[6] = 150 + rollsWithoutSix * 95`
+ *   with hard safety-net return 6 at `rollsWithoutSix >= 7`
+ * - Mid-Game Drought Relief (`gotisInYard < 4 && rollsWithoutSix >= 4`):
+ *   `weights[6] += (rollsWithoutSix - 3) * 50`, safety-net at `rollsWithoutSix >= 9`
+ * - Tactical boosts: capture (+85), safe star (+65), home entry (+40)
+ * - Subtle danger escape (+25 on 4, 5, 6) & comeback (+30 on 5, +40 on 6 if behind by 2+ finished)
+ * - Anti-Burn Drama (3rd six, `consecutiveSixes === 2`): `weights[6] = 65` (~11% chance)
  */
 export function computeSmartDiceWeights(
   playerState: PlayerRollContext,
   gameState: GameState,
 ): SmartDiceWeights {
   const weights: Record<DiceValue, number> = {
-    1: 10,
-    2: 10,
-    3: 10,
-    4: 10,
-    5: 10,
-    6: 10,
+    1: BASE_DICE_WEIGHT,
+    2: BASE_DICE_WEIGHT,
+    3: BASE_DICE_WEIGHT,
+    4: BASE_DICE_WEIGHT,
+    5: BASE_DICE_WEIGHT,
+    6: BASE_DICE_WEIGHT,
   };
 
-  const { color, tokens, turnsWithoutSix } = playerState;
-  const opponentColor = getOpponent(color);
-
-  const hasActiveOnTrack = tokens.some(
-    (t) => t.position !== BASE_POSITION && t.position !== HOME_POSITION,
+  const { color, tokens } = playerState;
+  const rollsWithoutSix = Math.max(
+    0,
+    playerState.rollsWithoutSix ?? playerState.turnsWithoutSix ?? 0,
   );
-  const allRemainingInBase = !hasActiveOnTrack && tokens.some((t) => t.position === BASE_POSITION);
+  const consecutiveSixes = Math.max(
+    0,
+    playerState.consecutiveSixes ??
+      gameState.consecutiveSixesByPlayer?.[color] ??
+      (gameState.currentTurn === color ? gameState.consecutiveSixes : 0),
+  );
 
-  // 1. Pity Timer: if 4+ turns passed without a 6 OR all tokens are stuck in base
-  let pityActive = false;
-  let targetSixShare = 0;
+  const context = analyzeBoardContext(color, gameState, tokens);
+  const antiBurnActive = consecutiveSixes === 2;
+  const safetyNetActive =
+    !antiBurnActive &&
+    ((context.gotisInYard === 4 && rollsWithoutSix >= JAILBREAK_SAFETY_NET_ROLLS) ||
+      rollsWithoutSix >= MIDGAME_SAFETY_NET_ROLLS);
 
-  if (turnsWithoutSix >= 4 || allRemainingInBase) {
-    pityActive = true;
-    if (allRemainingInBase && turnsWithoutSix >= 6) {
-      targetSixShare = 0.60;
-    } else if (allRemainingInBase && turnsWithoutSix >= 4) {
-      targetSixShare = 0.52;
-    } else if (allRemainingInBase) {
-      targetSixShare = 0.42;
-    } else if (turnsWithoutSix >= 7) {
-      targetSixShare = 0.58;
-    } else if (turnsWithoutSix >= 5) {
-      targetSixShare = 0.48;
-    } else {
-      targetSixShare = 0.40;
-    }
+  let jailbreakActive = false;
+  let droughtReliefActive = false;
+
+  // 1. Gradual Jailbreak Boost / Mid-Game Drought Relief
+  if (context.gotisInYard === 4) {
+    jailbreakActive = true;
+    weights[6] = JAILBREAK_SIX_BASE_WEIGHT + rollsWithoutSix * JAILBREAK_SIX_PER_ROLL_WEIGHT;
+  } else if (rollsWithoutSix >= MIDGAME_DROUGHT_THRESHOLD) {
+    droughtReliefActive = true;
+    weights[6] += (rollsWithoutSix - (MIDGAME_DROUGHT_THRESHOLD - 1)) * MIDGAME_DROUGHT_PER_ROLL_WEIGHT;
   }
 
-  // 2. Rubber-Banding: slight boost on 5 & 6 for the lagging player
-  const myProgress = calculatePlayerProgressScore(tokens);
-  const oppProgress = calculatePlayerProgressScore(gameState.tokens[opponentColor]);
-  const deficit = oppProgress - myProgress;
-  let rubberBandActive = false;
-
-  if (deficit >= 12) {
-    rubberBandActive = true;
-    const boost = Math.min(7, Math.floor(deficit / 10) * 1.5 + 1.5);
-    weights[5] += boost;
-    weights[6] += boost * 1.35;
+  // 2. Tactical Capture, Safe Star & Home Entry Boosts (each unique distance applied once)
+  for (const dist of context.captureDistances) {
+    weights[dist] += CAPTURE_BOOST_WEIGHT;
+  }
+  for (const dist of context.safeStarDistances) {
+    weights[dist] += SAFE_STAR_BOOST_WEIGHT;
+  }
+  for (const dist of context.homeEntryDistances) {
+    weights[dist] += HOME_ENTRY_BOOST_WEIGHT;
   }
 
-  // 3. Action / Capture Boost: boost exact dice values (1–6) that capture an opponent
-  const captureNumbers: DiceValue[] = [];
-  if (hasActiveOnTrack) {
-    for (const face of FACES) {
-      const report = detectCaptureOpportunities(gameState, color, face, gameState.config);
-      if (report.hasCapture) {
-        captureNumbers.push(face);
-        weights[face] += face === 6 ? 6 : 8;
-      }
-    }
+  // 3. Subtle Danger Escape & Comeback
+  if (context.isInDanger) {
+    weights[4] += DANGER_ESCAPE_BOOST_WEIGHT;
+    weights[5] += DANGER_ESCAPE_BOOST_WEIGHT;
+    weights[6] += DANGER_ESCAPE_BOOST_WEIGHT;
   }
 
-  // Normalize pity timer so P(6) genuinely lands in the configured 40%–60% window
-  if (pityActive) {
-    const nonSixSum = weights[1] + weights[2] + weights[3] + weights[4] + weights[5];
-    const desiredSixWeight = (targetSixShare / (1 - targetSixShare)) * nonSixSum;
-    weights[6] = Math.max(weights[6], desiredSixWeight);
+  const comebackActive = context.opponentFinished - context.gotisFinished >= 2;
+  if (comebackActive) {
+    weights[5] += COMEBACK_FIVE_BOOST_WEIGHT;
+    weights[6] += COMEBACK_SIX_BOOST_WEIGHT;
   }
 
-  // Never artificially feed a 3rd consecutive 6 — keep classic triple-six drama authentic
-  if (gameState.consecutiveSixes >= 2 && gameState.currentTurn === color) {
-    weights[6] = Math.min(weights[6], 8);
+  // 4. Anti-Burn Drama (3rd consecutive 6): keep triple-six possible (~11%) but rare
+  if (antiBurnActive) {
+    weights[6] = ANTI_BURN_THIRD_SIX_WEIGHT;
   }
 
-  return { weights, pityActive, rubberBandActive, captureNumbers };
+  return {
+    weights,
+    context,
+    safetyNetActive,
+    jailbreakActive,
+    droughtReliefActive,
+    antiBurnActive,
+    comebackActive,
+    pityActive: jailbreakActive || droughtReliefActive,
+    rubberBandActive: comebackActive,
+    captureNumbers: context.captureDistances,
+  };
 }
 
 /**
- * Dynamic weighted dice roller ("Ludo King" style anti-frustration & drama engine).
- * Accepts an optional uniform `[0, 1)` RNG provider (server passes Node `crypto.randomInt`).
+ * Selects a dice face (1..6) using cumulative integer weights and the supplied RNG.
  */
-export function getSmartDiceRoll(
-  playerState: PlayerRollContext,
-  gameState: GameState,
-  unitRandom: () => number = defaultUnitRandom,
+export function selectWeightedDice(
+  weights: Readonly<Record<DiceValue, number>>,
+  randomInt: DiceRandomIntFn = defaultCryptoRandomInt,
 ): DiceValue {
-  const { weights } = computeSmartDiceWeights(playerState, gameState);
+  const cumulative: number[] = [];
   let totalWeight = 0;
+
   for (const face of FACES) {
-    totalWeight += weights[face];
+    const w = Math.max(0, Math.round(weights[face]));
+    totalWeight += w;
+    cumulative.push(totalWeight);
   }
 
-  let threshold = unitRandom() * totalWeight;
-  for (const face of FACES) {
-    threshold -= weights[face];
-    if (threshold <= 0) {
-      return face;
+  if (totalWeight <= 0) {
+    return (randomInt(FACES.length) + 1) as DiceValue;
+  }
+
+  const pick = randomInt(totalWeight);
+  for (let i = 0; i < FACES.length; i += 1) {
+    if (pick < cumulative[i]!) {
+      return FACES[i]!;
     }
   }
 
   return 6;
+}
+
+/**
+ * Primary Context-Aware Weighted Dice roller.
+ * Uses `randomInt(maxExclusive)` mapped against cumulative weights:
+ * - Server passes Node `crypto.randomInt(0, maxExclusive)`.
+ * - Client defaults to Web Crypto `crypto.getRandomValues` with rejection sampling.
+ */
+export function rollSmartDice(
+  playerState: PlayerRollContext,
+  gameState: GameState,
+  randomInt: DiceRandomIntFn = defaultCryptoRandomInt,
+): DiceValue {
+  const result = computeSmartDiceWeights(playerState, gameState);
+  if (result.safetyNetActive) {
+    return 6;
+  }
+  return selectWeightedDice(result.weights, randomInt);
+}
+
+/**
+ * Backward-compatible wrapper around `rollSmartDice`.
+ * Accepts an optional uniform `[0, 1)` RNG provider for deterministic testing.
+ */
+export function getSmartDiceRoll(
+  playerState: PlayerRollContext,
+  gameState: GameState,
+  unitRandom?: () => number,
+): DiceValue {
+  if (!unitRandom) {
+    return rollSmartDice(playerState, gameState, defaultCryptoRandomInt);
+  }
+  return rollSmartDice(playerState, gameState, (maxExclusive) => {
+    const clamped = Math.min(0.999999999999, Math.max(0, unitRandom()));
+    return Math.floor(clamped * maxExclusive);
+  });
 }

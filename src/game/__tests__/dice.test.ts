@@ -3,18 +3,24 @@ import net from 'node:net';
 import path from 'node:path';
 import { io, type Socket } from 'socket.io-client';
 import { afterAll, describe, expect, it } from 'vitest';
-import { rollFairDice } from '../../../server/dice.ts';
+import { rollFairDice, rollSmartServerDice } from '../../../server/dice.ts';
 import type { AckResult, DiceRollPayload, GotiMovePayload, JoinRoomData } from '../../shared/protocol';
 import {
   BASE_POSITION,
+  HOME_POSITION,
   MAX_CONSECUTIVE_SIXES,
   START_POSITION,
+  analyzeBoardContext,
   applyMove,
+  computeSmartDiceWeights,
   createInitialGame,
   isValidDiceValue,
   rollDice,
+  rollSmartDice,
   type DiceValue,
+  type GameState,
   type PlayerColor,
+  type PlayerTokens,
 } from '../index';
 
 const FACES: readonly DiceValue[] = [1, 2, 3, 4, 5, 6];
@@ -357,6 +363,14 @@ describe('Multiplayer server-client dice synchronization', () => {
       expect(blueEvt.stats.blue.sixes).toBe(blueSixes);
       expect(blueEvt.stats.yellow.rolls).toBe(yellowRolls);
       expect(blueEvt.stats.yellow.sixes).toBe(yellowSixes);
+      expect(blueEvt.nextState.rollsWithoutSix).toBeDefined();
+      expect(blueEvt.nextState.consecutiveSixesByPlayer).toBeDefined();
+      if (blueEvt.diceValue === 6) {
+        expect(blueEvt.nextState.rollsWithoutSix![currentTurn]).toBe(0);
+      } else {
+        expect(blueEvt.nextState.rollsWithoutSix![currentTurn]).toBeGreaterThanOrEqual(1);
+        expect(blueEvt.nextState.consecutiveSixesByPlayer![currentTurn]).toBe(0);
+      }
 
       // Verify duplicate eventId is rejected without changing state
       if (!testedDuplicate && blueEvt.nextState.phase === 'rolling') {
@@ -398,4 +412,199 @@ describe('Multiplayer server-client dice synchronization', () => {
     expect(blueRolls).toBeGreaterThanOrEqual(5);
     expect(yellowRolls).toBeGreaterThanOrEqual(5);
   }, 15_000);
+});
+
+function withTokenPositions(
+  base: GameState,
+  blue: [number, number, number, number],
+  yellow: [number, number, number, number],
+  overrides?: Partial<GameState>,
+): GameState {
+  const mk = (color: PlayerColor, positions: [number, number, number, number]): PlayerTokens => [
+    { id: 0, color, position: positions[0] },
+    { id: 1, color, position: positions[1] },
+    { id: 2, color, position: positions[2] },
+    { id: 3, color, position: positions[3] },
+  ];
+  return {
+    ...base,
+    tokens: {
+      blue: mk('blue', blue),
+      yellow: mk('yellow', yellow),
+    },
+    ...overrides,
+  };
+}
+
+describe('Context-Aware Weighted Dice Algorithm (10,000-roll simulations)', () => {
+  const SAMPLE_SIZE = 10_000;
+
+  it('analyzes yard, finished, capture, safe star, home entry, and danger board context accurately', () => {
+    // Blue token 0 at 5 (can reach star 8 on 3; Yellow at global 2 is 3 behind -> danger!)
+    // Blue token 1 at 54 (home stretch -> reaches 56 on 2)
+    // Blue token 2 at 10 (Yellow at global 14 is 4 ahead -> capture on 4)
+    // Blue token 3 at -1 (in yard)
+    // Yellow token 0 at 28 (global 2), token 1 at 40 (global 14), tokens 2 & 3 at 56 (finished)
+    const state = withTokenPositions(
+      createInitialGame({ now: 0 }),
+      [5, 54, 10, BASE_POSITION],
+      [28, 40, HOME_POSITION, HOME_POSITION],
+    );
+
+    const ctx = analyzeBoardContext('blue', state);
+    expect(ctx.gotisInYard).toBe(1);
+    expect(ctx.gotisFinished).toBe(0);
+    expect(ctx.opponentFinished).toBe(2);
+    expect(ctx.captureDistances).toEqual([4]);
+    expect(ctx.safeStarDistances).toEqual([3]);
+    expect(ctx.homeEntryDistances).toEqual([2]);
+    expect(ctx.isInDanger).toBe(true);
+
+    const res = computeSmartDiceWeights(
+      { color: 'blue', tokens: state.tokens.blue, rollsWithoutSix: 0, consecutiveSixes: 0 },
+      state,
+    );
+    expect(res.weights).toEqual({
+      1: 100,
+      2: 140, // +40 home entry
+      3: 165, // +65 safe star
+      4: 210, // +85 capture +25 danger escape
+      5: 155, // +25 danger escape +30 comeback
+      6: 165, // +25 danger escape +40 comeback
+    });
+
+    // Protected same-color block cannot be counted as capture target or danger threat
+    const blockState = withTokenPositions(
+      createInitialGame({ now: 0, config: { protectSameColorBlock: true } }),
+      [10, 10, BASE_POSITION, BASE_POSITION],
+      [30, 40, 40, BASE_POSITION], // Yellow 30 = global 4 (6 behind blue), Yellow 40+40 = protected block at global 14
+    );
+    const blockCtx = analyzeBoardContext('blue', blockState);
+    expect(blockCtx.captureDistances).toEqual([]);
+    expect(blockCtx.isInDanger).toBe(false);
+  });
+
+  it('ramps jailbreak P(6) gradually over 10,000 rolls per step with zero invalid outputs', () => {
+    const start = createInitialGame({ now: 0 });
+    const expectedRates: Array<{ rollsWithoutSix: number; expected: number }> = [
+      { rollsWithoutSix: 0, expected: 150 / 650 },
+      { rollsWithoutSix: 1, expected: 245 / 745 },
+      { rollsWithoutSix: 2, expected: 340 / 840 },
+      { rollsWithoutSix: 3, expected: 435 / 935 },
+    ];
+
+    const observedRates: number[] = [];
+    for (const { rollsWithoutSix, expected } of expectedRates) {
+      let sixes = 0;
+      for (let i = 0; i < SAMPLE_SIZE; i += 1) {
+        const value = rollSmartServerDice('blue', start, { rollsWithoutSix, consecutiveSixes: 0 });
+        expect(isValidDiceValue(value)).toBe(true);
+        if (value === 6) sixes += 1;
+      }
+      const rate = sixes / SAMPLE_SIZE;
+      observedRates.push(rate);
+      expect(Math.abs(rate - expected)).toBeLessThan(0.03);
+    }
+
+    // Confirm monotonic upward ramp
+    expect(observedRates[0]!).toBeLessThan(observedRates[1]!);
+    expect(observedRates[1]!).toBeLessThan(observedRates[2]!);
+    expect(observedRates[2]!).toBeLessThan(observedRates[3]!);
+    console.log(
+      `[Jailbreak Ramp 10k] ${observedRates.map((r, idx) => `r=${idx}: ${(r * 100).toFixed(2)}%`).join(' -> ')}`,
+    );
+  });
+
+  it('enforces exact safety-net bounds (7+ in yard, 9+ mid-game) without guaranteeing early rolls', () => {
+    const yardState = createInitialGame({ now: 0 });
+    const midState = withTokenPositions(yardState, [10, -1, -1, -1], [20, -1, -1, -1]);
+
+    // Yard safety-net at 7+ returns 6 every time
+    for (let i = 0; i < 200; i += 1) {
+      expect(rollSmartServerDice('blue', yardState, { rollsWithoutSix: 7, consecutiveSixes: 0 })).toBe(6);
+      expect(rollSmartDice({ color: 'blue', tokens: yardState.tokens.blue, rollsWithoutSix: 7 }, yardState)).toBe(6);
+    }
+
+    // Yard at 6 is NOT 100% guaranteed
+    let yard6NonSix = 0;
+    for (let i = 0; i < 200; i += 1) {
+      if (rollSmartServerDice('blue', yardState, { rollsWithoutSix: 6, consecutiveSixes: 0 }) !== 6) {
+        yard6NonSix += 1;
+      }
+    }
+    expect(yard6NonSix).toBeGreaterThan(0);
+
+    // Mid-game safety-net at 9+ returns 6 every time
+    for (let i = 0; i < 200; i += 1) {
+      expect(rollSmartServerDice('blue', midState, { rollsWithoutSix: 9, consecutiveSixes: 0 })).toBe(6);
+    }
+
+    // Mid-game at 8 is NOT 100% guaranteed
+    let mid8NonSix = 0;
+    for (let i = 0; i < 200; i += 1) {
+      if (rollSmartServerDice('blue', midState, { rollsWithoutSix: 8, consecutiveSixes: 0 }) !== 6) {
+        mid8NonSix += 1;
+      }
+    }
+    expect(mid8NonSix).toBeGreaterThan(0);
+  });
+
+  it('biases capture roll (+85) across 10,000 server rolls and keeps client Web Crypto fallback valid', () => {
+    // Blue at 10 (global 10), Yellow at 40 (global 14) -> exact capture on 4, no star/danger/comeback
+    const captureState = withTokenPositions(
+      createInitialGame({ now: 0 }),
+      [10, -1, -1, -1],
+      [40, -1, -1, -1],
+    );
+
+    const serverCounts = makeEmptyCounts();
+    const clientCounts = makeEmptyCounts();
+    for (let i = 0; i < SAMPLE_SIZE; i += 1) {
+      const sv = rollSmartServerDice('blue', captureState, { rollsWithoutSix: 0, consecutiveSixes: 0 });
+      const cv = rollSmartDice(
+        { color: 'blue', tokens: captureState.tokens.blue, rollsWithoutSix: 0, consecutiveSixes: 0 },
+        captureState,
+      );
+      expect(isValidDiceValue(sv)).toBe(true);
+      expect(isValidDiceValue(cv)).toBe(true);
+      serverCounts[sv] += 1;
+      clientCounts[cv] += 1;
+    }
+
+    const expectedCaptureRate = 185 / 685;
+    const expectedOtherRate = 100 / 685;
+    const serverCapRate = serverCounts[4] / SAMPLE_SIZE;
+    const clientCapRate = clientCounts[4] / SAMPLE_SIZE;
+    const serverOtherAvg = (SAMPLE_SIZE - serverCounts[4]) / (5 * SAMPLE_SIZE);
+
+    console.log(
+      `[Capture Bias 10k] server P(4)=${(serverCapRate * 100).toFixed(2)}% | client P(4)=${(clientCapRate * 100).toFixed(2)}% | other avg=${(serverOtherAvg * 100).toFixed(2)}% (expected ${(expectedCaptureRate * 100).toFixed(2)}% vs ${(expectedOtherRate * 100).toFixed(2)}%)`,
+    );
+
+    expect(Math.abs(serverCapRate - expectedCaptureRate)).toBeLessThan(0.025);
+    expect(Math.abs(clientCapRate - expectedCaptureRate)).toBeLessThan(0.025);
+    expect(serverCapRate).toBeGreaterThan(serverOtherAvg + 0.09);
+  });
+
+  it('keeps 3rd consecutive 6 rare (~11.5%) across 10,000 rolls', () => {
+    const state = withTokenPositions(
+      createInitialGame({ now: 0 }),
+      [10, -1, -1, -1],
+      [20, -1, -1, -1],
+      { consecutiveSixes: 2, consecutiveSixesByPlayer: { blue: 2, yellow: 0 } },
+    );
+
+    let sixes = 0;
+    for (let i = 0; i < SAMPLE_SIZE; i += 1) {
+      const value = rollSmartServerDice('blue', state, { rollsWithoutSix: 0, consecutiveSixes: 2 });
+      expect(isValidDiceValue(value)).toBe(true);
+      if (value === 6) sixes += 1;
+    }
+
+    const rate = sixes / SAMPLE_SIZE;
+    const expected = 65 / 565;
+    console.log(`[Anti-Burn 3rd Six 10k] P(6)=${(rate * 100).toFixed(2)}% (expected ${(expected * 100).toFixed(2)}%)`);
+    expect(Math.abs(rate - expected)).toBeLessThan(0.025);
+    expect(sixes).toBeGreaterThan(0);
+  });
 });
