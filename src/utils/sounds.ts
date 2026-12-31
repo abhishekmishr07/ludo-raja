@@ -208,7 +208,8 @@ export const soundFx = {
 
   /**
    * Ludo King–style ivory dice shake, tumble rattle, and double-bounce wooden tray landing.
-   * Precisely timed to match Dice3D.tsx DURATION_MS = 680ms (bounces at t=0.62 -> 422ms, t=0.88 -> 598ms).
+   * Precisely timed to match Dice3D.tsx DICE_ROLL_DURATION_MS = 800ms
+   * (bounces at t=0.62 -> 496ms, t=0.88 -> 704ms, settle tap -> 775ms).
    */
   diceRattle(eventId?: string) {
     if (!checkEventOnce(eventId ? `roll:${eventId}` : undefined)) return;
@@ -218,36 +219,36 @@ export const soundFx = {
     const t0 = ctx.currentTime + 0.005;
 
     // Hand flick / shaker whoosh as the die launches into the air
-    scheduleNoiseBurst(ctx, out, t0, 0.11, 'bandpass', 950, 1.4, 0.34, 2400);
+    scheduleNoiseBurst(ctx, out, t0, 0.125, 'bandpass', 950, 1.4, 0.34, 2400);
 
     // Rapid tumbling rattle in the cup / air (accelerating-then-slowing feel)
     const rattleHits: Array<{ dt: number; vel: number }> = [
-      { dt: 0.008, vel: 0.65 },
-      { dt: 0.044, vel: 0.78 },
-      { dt: 0.078, vel: 0.56 },
-      { dt: 0.114, vel: 0.88 },
-      { dt: 0.156, vel: 0.72 },
-      { dt: 0.200, vel: 0.92 },
-      { dt: 0.248, vel: 0.68 },
-      { dt: 0.300, vel: 0.84 },
-      { dt: 0.354, vel: 0.60 },
+      { dt: 0.010, vel: 0.65 },
+      { dt: 0.052, vel: 0.78 },
+      { dt: 0.094, vel: 0.56 },
+      { dt: 0.138, vel: 0.88 },
+      { dt: 0.186, vel: 0.72 },
+      { dt: 0.238, vel: 0.92 },
+      { dt: 0.294, vel: 0.68 },
+      { dt: 0.354, vel: 0.84 },
+      { dt: 0.418, vel: 0.60 },
     ];
     for (const hit of rattleHits) {
       scheduleDiceClack(ctx, out, t0 + hit.dt + rand(-0.006, 0.006), hit.vel * rand(0.9, 1.1));
     }
 
-    // First big board bounce (matches Dice3D bounce peak landing at t=0.62 * 680ms = 421.6ms)
-    scheduleDiceClack(ctx, out, t0 + 0.422, 1.15, true);
+    // First big board bounce (matches Dice3D bounce peak landing at t=0.62 * 800ms = 496ms)
+    scheduleDiceClack(ctx, out, t0 + 0.496, 1.15, true);
     // Tiny edge micro-chatter right after impact
-    scheduleDiceClack(ctx, out, t0 + 0.462, 0.42);
+    scheduleDiceClack(ctx, out, t0 + 0.542, 0.42);
     // Short tip-over roll hit between bounce 1 and bounce 2
-    scheduleDiceClack(ctx, out, t0 + 0.532, 0.58);
+    scheduleDiceClack(ctx, out, t0 + 0.625, 0.58);
 
-    // Second smaller bounce (matches t=0.88 * 680ms = 598.4ms)
-    scheduleDiceClack(ctx, out, t0 + 0.598, 0.82, true);
+    // Second smaller bounce (matches t=0.88 * 800ms = 704ms)
+    scheduleDiceClack(ctx, out, t0 + 0.704, 0.82, true);
 
     // Final crisp settle tap as die rests flat
-    scheduleDiceClack(ctx, out, t0 + 0.660, 0.48);
+    scheduleDiceClack(ctx, out, t0 + 0.775, 0.52);
   },
 
   /**

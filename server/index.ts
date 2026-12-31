@@ -10,15 +10,16 @@ import {
   applyMove,
   createInitialGame,
   getFinishedCount,
+  isValidDiceValue,
   resetForRematch,
   rollDice,
-  type DiceValue,
   type GameConfig,
   type GameState,
   type MatchStats,
   type PlayerColor,
   type TokenId,
 } from '../src/game/index.ts';
+import { rollFairDice } from './dice.ts';
 import type {
   AckResult,
   ChatMessage,
@@ -444,6 +445,10 @@ io.on('connection', (socket) => {
         ack?.({ ok: false, error: 'Not your turn.' });
         return;
       }
+      if (room.game.phase !== 'rolling') {
+        ack?.({ ok: false, error: `Cannot roll dice during phase "${room.game.phase}".` });
+        return;
+      }
 
       const { eventId, duplicate } = recordEventId(room, incomingReq.eventId);
       if (duplicate) {
@@ -453,8 +458,13 @@ io.on('connection', (socket) => {
 
       try {
         const now = Date.now();
-        const diceValue = crypto.randomInt(1, 7) as DiceValue;
+        const diceValue = rollFairDice();
         const result = rollDice(room.game, diceValue, { now, autoPlaySingleMove: true });
+
+        if (!isValidDiceValue(result.diceValue) || result.diceValue !== diceValue || result.state.diceValue !== diceValue) {
+          throw new GameRuleError('INVALID_DICE_VALUE', 'Server dice result validation failed.');
+        }
+
         room.game = result.state;
         room.updatedAt = now;
 

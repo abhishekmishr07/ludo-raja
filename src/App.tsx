@@ -19,6 +19,7 @@ import {
   getFinishedCount,
   getStepPathPositions,
   getTokenCoord,
+  isValidDiceValue,
   resetForRematch,
   rollDice,
   type DiceValue,
@@ -40,7 +41,7 @@ import {
 import { Logo } from './components/Logo';
 import { Board2D, type BoardEffect } from './components/Board2D';
 import { CaptureCelebration, type CaptureCelebrationInfo } from './components/CaptureCelebration';
-import { Dice3D } from './components/Dice3D';
+import { DICE_ROLL_DURATION_MS, Dice3D } from './components/Dice3D';
 import { ChatDrawer } from './components/ChatDrawer';
 import { ChatPopup } from './components/ChatPopup';
 import { EmojiOverlay, type FloatingEmojiItem } from './components/EmojiOverlay';
@@ -68,14 +69,24 @@ function getOrCreateSessionId(): string {
   }
 }
 
+const UINT32_MAX_MULTIPLE_OF_6 = 4_294_967_292; // floor(2^32 / 6) * 6 (zero modulo bias)
+
+/** Unbiased CSPRNG dice roll used ONLY in offline Demo mode. Online mode always uses server crypto.randomInt(1, 7). */
 function randomDiceValue(): DiceValue {
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     const arr = new Uint32Array(1);
-    crypto.getRandomValues(arr);
-    return ((arr[0]! % 6) + 1) as DiceValue;
+    let sample: number;
+    do {
+      crypto.getRandomValues(arr);
+      sample = arr[0]!;
+    } while (sample >= UINT32_MAX_MULTIPLE_OF_6);
+    return ((sample % 6) + 1) as DiceValue;
   }
   return (Math.floor(Math.random() * 6) + 1) as DiceValue;
 }
+
+const MAX_SEEN_EVENT_IDS = 200;
+const SOCKET_ACK_TIMEOUT_MS = 5000;
 
 function createInitialStats(now: number): MatchStats {
   return {
@@ -196,11 +207,41 @@ export function App() {
   mutedRef.current = muted;
   const gameRef = useRef(gameState);
   gameRef.current = gameState;
+  const isRollingRef = useRef(isRolling);
+  isRollingRef.current = isRolling;
+  const isAnimatingRef = useRef(isAnimating);
+  isAnimatingRef.current = isAnimating;
   const lockRef = useRef(false);
+  const matchEpochRef = useRef(0);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const pendingSnapshotRef = useRef<RoomSnapshot | null>(null);
   const playersRef = useRef(players);
   playersRef.current = players;
   const timersRef = useRef<number[]>([]);
   const toastTimerRef = useRef<number | null>(null);
+
+  const markEventSeen = useCallback((eventId: string): boolean => {
+    const seen = seenEventIdsRef.current;
+    if (seen.has(eventId)) return false;
+    seen.add(eventId);
+    if (seen.size > MAX_SEEN_EVENT_IDS) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
+    return true;
+  }, []);
+
+  const flushPendingSnapshot = useCallback(() => {
+    const snap = pendingSnapshotRef.current;
+    if (!snap) return;
+    pendingSnapshotRef.current = null;
+    setRoomCode(snap.code);
+    setPlayers(snap.players);
+    setGameState(snap.game);
+    if (snap.stats) setMatchStats(snap.stats);
+    setMessages([...snap.messages]);
+    if (snap.game.diceValue) setDisplayDice(snap.game.diceValue);
+  }, []);
 
   const schedule = useCallback((fn: () => void, ms: number) => {
     const id = window.setTimeout(fn, ms);
@@ -279,6 +320,7 @@ export function App() {
     ) => {
       const tokenKey = `${color}:${tokenId}`;
       const steps = getStepPathPositions(from, to);
+      isAnimatingRef.current = true;
       setIsAnimating(true);
 
       let idx = 0;
@@ -322,7 +364,9 @@ export function App() {
             setHoppingKey(null);
             setGameState(nextState);
             setIsAnimating(false);
+            isAnimatingRef.current = false;
             lockRef.current = false;
+            flushPendingSnapshot();
             if (gameWon) {
               if (playModeRef.current === 'online' && nextState.winner !== myColorRef.current) {
                 soundFx.defeatSting();
@@ -349,7 +393,9 @@ export function App() {
           setHoppingKey(null);
           setGameState(nextState);
           setIsAnimating(false);
+          isAnimatingRef.current = false;
           lockRef.current = false;
+          flushPendingSnapshot();
           if (gameWon) {
             if (playModeRef.current === 'online' && nextState.winner !== myColorRef.current) {
               soundFx.defeatSting();
@@ -362,7 +408,7 @@ export function App() {
 
       stepNext();
     },
-    [schedule, showToast, spawnBoardFx],
+    [flushPendingSnapshot, schedule, showToast, spawnBoardFx],
   );
 
   useEffect(() => {
@@ -381,6 +427,78 @@ export function App() {
     }
   }, [myName]);
 
+  const handleIncomingDiceRoll = useCallback(
+    (payload: DiceRollPayload) => {
+      if (playModeRef.current !== 'online') return;
+      if (!isValidDiceValue(payload.diceValue) || payload.nextState.diceValue !== payload.diceValue) {
+        lockRef.current = false;
+        showToast('Invalid dice payload ignored.', 1400, true);
+        return;
+      }
+      if (!markEventSeen(`roll:${payload.eventId}`)) return;
+
+      lockRef.current = true;
+      isRollingRef.current = true;
+      setIsRolling(true);
+      setDisplayDice(payload.diceValue);
+      setRollTrigger((n) => n + 1);
+      if (payload.stats) setMatchStats(payload.stats);
+      soundFx.diceRattle(payload.eventId);
+
+      schedule(() => {
+        isRollingRef.current = false;
+        setIsRolling(false);
+        if (payload.tripleSixCancelled) {
+          soundFx.tripleCancel();
+          setGameState(payload.nextState);
+          showToast('Three 6s — turn passed', 1700, true);
+          lockRef.current = false;
+          flushPendingSnapshot();
+          return;
+        }
+        if (payload.turnPassed) {
+          setGameState(payload.nextState);
+          showToast('No move — turn passed', 1100);
+          lockRef.current = false;
+          flushPendingSnapshot();
+          return;
+        }
+        if (payload.diceValue === 6) {
+          soundFx.six();
+        }
+        // No pre-move capture spoiler! Players spot captures themselves; celebration triggers after cutting.
+        if (payload.autoMove) {
+          const mv = payload.autoMove;
+          if (mv.stats) setMatchStats(mv.stats);
+          isAnimatingRef.current = true;
+          setIsAnimating(true);
+          schedule(() => {
+            playMoveAnimation(
+              mv.player,
+              mv.tokenId,
+              mv.from,
+              mv.to,
+              mv.captured,
+              mv.reachesHome,
+              mv.grantsExtraTurn,
+              mv.gameWon,
+              mv.nextState,
+              true,
+            );
+          }, 220);
+          return;
+        }
+        setGameState(payload.nextState);
+        lockRef.current = false;
+        flushPendingSnapshot();
+      }, DICE_ROLL_DURATION_MS);
+    },
+    [flushPendingSnapshot, markEventSeen, playMoveAnimation, schedule, showToast],
+  );
+
+  const handleIncomingDiceRollRef = useRef(handleIncomingDiceRoll);
+  handleIncomingDiceRollRef.current = handleIncomingDiceRoll;
+
   useEffect(() => {
     const serverUrl = (import.meta.env.VITE_SERVER_URL as string | undefined) || undefined;
     const socket = io(serverUrl, {
@@ -391,13 +509,10 @@ export function App() {
     });
     socketRef.current = socket;
 
-    const applySnapshot = (snapshot: RoomSnapshot) => {
+    const applySnapshot = (snapshot: RoomSnapshot, forceSync = false) => {
       setRoomCode(snapshot.code);
       setPlayers(snapshot.players);
-      setGameState(snapshot.game);
-      if (snapshot.stats) setMatchStats(snapshot.stats);
       setMessages([...snapshot.messages]);
-      if (snapshot.game.diceValue) setDisplayDice(snapshot.game.diceValue);
 
       if (snapshot.status === 'playing' || snapshot.status === 'finished') {
         if (viewRef.current === 'create_lobby' || viewRef.current === 'join_form') {
@@ -407,6 +522,33 @@ export function App() {
           showToast('Game started', 1200);
         }
       }
+
+      if (forceSync) {
+        clearScheduled();
+        pendingSnapshotRef.current = null;
+        isRollingRef.current = false;
+        isAnimatingRef.current = false;
+        lockRef.current = false;
+        setIsRolling(false);
+        setIsAnimating(false);
+        setDisplayOverrides({});
+        setHoppingKey(null);
+        setSlidingBackKeys(new Set());
+        setGameState(snapshot.game);
+        if (snapshot.stats) setMatchStats(snapshot.stats);
+        if (snapshot.game.diceValue) setDisplayDice(snapshot.game.diceValue);
+        return;
+      }
+
+      // Avoid interrupting an active dice roll or token hop animation with a passive roomState broadcast
+      if (isRollingRef.current || isAnimatingRef.current) {
+        pendingSnapshotRef.current = snapshot;
+        return;
+      }
+
+      setGameState(snapshot.game);
+      if (snapshot.stats) setMatchStats(snapshot.stats);
+      if (snapshot.game.diceValue) setDisplayDice(snapshot.game.diceValue);
     };
 
     socket.on('connect', () => {
@@ -429,7 +571,7 @@ export function App() {
             (res: AckResult<JoinRoomData>) => {
               if (res.ok && res.data) {
                 setMyColor(res.data.color);
-                applySnapshot(res.data.snapshot);
+                applySnapshot(res.data.snapshot, true);
               }
             },
           );
@@ -451,63 +593,16 @@ export function App() {
 
     socket.on('roomState', (snapshot: RoomSnapshot) => {
       if (playModeRef.current !== 'online') return;
-      applySnapshot(snapshot);
+      applySnapshot(snapshot, false);
     });
 
     socket.on('diceRoll', (payload: DiceRollPayload) => {
-      if (playModeRef.current !== 'online') return;
-      lockRef.current = true;
-      setIsRolling(true);
-      setDisplayDice(payload.diceValue);
-      setRollTrigger((n) => n + 1);
-      if (payload.stats) setMatchStats(payload.stats);
-      soundFx.diceRattle(payload.eventId);
-
-      schedule(() => {
-        setIsRolling(false);
-        if (payload.tripleSixCancelled) {
-          soundFx.tripleCancel();
-          setGameState(payload.nextState);
-          showToast('Three 6s — turn passed', 1700, true);
-          lockRef.current = false;
-          return;
-        }
-        if (payload.turnPassed) {
-          setGameState(payload.nextState);
-          showToast('No move — turn passed', 1100);
-          lockRef.current = false;
-          return;
-        }
-        if (payload.diceValue === 6) {
-          soundFx.six();
-        }
-        // No pre-move capture spoiler! Players spot captures themselves; celebration triggers after cutting.
-        if (payload.autoMove) {
-          const mv = payload.autoMove;
-          if (mv.stats) setMatchStats(mv.stats);
-          schedule(() => {
-            playMoveAnimation(
-              mv.player,
-              mv.tokenId,
-              mv.from,
-              mv.to,
-              mv.captured,
-              mv.reachesHome,
-              mv.grantsExtraTurn,
-              mv.gameWon,
-              mv.nextState,
-              true,
-            );
-          }, 220);
-          return;
-        }
-        setGameState(payload.nextState);
-        lockRef.current = false;
-      }, 680);
+      handleIncomingDiceRollRef.current(payload);
     });
 
     socket.on('gotiMove', (payload: GotiMovePayload) => {
       if (playModeRef.current !== 'online') return;
+      if (!markEventSeen(`move:${payload.eventId}`)) return;
       lockRef.current = true;
       if (payload.stats) setMatchStats(payload.stats);
       playMoveAnimation(
@@ -543,8 +638,13 @@ export function App() {
 
     socket.on('rematch', (snapshot: RoomSnapshot) => {
       if (playModeRef.current !== 'online') return;
+      matchEpochRef.current += 1;
+      seenEventIdsRef.current.clear();
+      pendingSnapshotRef.current = null;
       clearScheduled();
       lockRef.current = false;
+      isRollingRef.current = false;
+      isAnimatingRef.current = false;
       setIsRolling(false);
       setIsAnimating(false);
       setCaptureCeleb(null);
@@ -564,7 +664,7 @@ export function App() {
       clearScheduled();
       socket.disconnect();
     };
-  }, [clearScheduled, playMoveAnimation, schedule, showChatPopup, showToast, spawnEmoji]);
+  }, [clearScheduled, markEventSeen, playMoveAnimation, schedule, showChatPopup, showToast, spawnEmoji]);
 
   const effectiveName = myName.trim() || 'Player 1';
 
@@ -640,8 +740,13 @@ export function App() {
           setErrorMsg(res.error ?? 'Unable to join room.');
           return;
         }
+        matchEpochRef.current += 1;
+        seenEventIdsRef.current.clear();
+        pendingSnapshotRef.current = null;
         clearScheduled();
         lockRef.current = false;
+        isRollingRef.current = false;
+        isAnimatingRef.current = false;
         setIsRolling(false);
         setIsAnimating(false);
         setCaptureCeleb(null);
@@ -673,8 +778,15 @@ export function App() {
   };
 
   const handleStartDemo = () => {
+    matchEpochRef.current += 1;
+    seenEventIdsRef.current.clear();
+    pendingSnapshotRef.current = null;
     clearScheduled();
     lockRef.current = false;
+    isRollingRef.current = false;
+    isAnimatingRef.current = false;
+    setIsRolling(false);
+    setIsAnimating(false);
     setPlayMode('demo');
     setErrorMsg(null);
     setMyColor('blue');
@@ -715,23 +827,40 @@ export function App() {
 
   const handleRollDice = () => {
     soundFx.unlock();
-    if (lockRef.current || isRolling || isAnimating) return;
+    if (lockRef.current || isRollingRef.current || isAnimatingRef.current) return;
     const current = gameRef.current;
     if (current.status !== 'playing' || current.phase !== 'rolling') return;
 
     if (playMode === 'online') {
       if (current.currentTurn !== myColor) return;
+      const socket = socketRef.current;
+      if (!socket || !socket.connected) {
+        showToast('Reconnecting... please wait.', 1400, true);
+        return;
+      }
       lockRef.current = true;
-      socketRef.current?.emit(
-        'diceRoll',
-        { eventId: makeEventId('roll') },
-        (res: AckResult<DiceRollPayload>) => {
-          if (!res.ok) {
+      const epoch = matchEpochRef.current;
+      const eventId = makeEventId('roll');
+      socket
+        .timeout(SOCKET_ACK_TIMEOUT_MS)
+        .emit('diceRoll', { eventId }, (err: Error | null, res?: AckResult<DiceRollPayload>) => {
+          if (epoch !== matchEpochRef.current) return;
+          if (err) {
             lockRef.current = false;
-            if (res.error) showToast(res.error, 1400, true);
+            showToast('Roll request timed out. Try again.', 1400, true);
+            return;
           }
-        },
-      );
+          if (!res?.ok) {
+            lockRef.current = false;
+            if (res?.error) showToast(res.error, 1400, true);
+            return;
+          }
+          // Deduplicated fallback: ensures the roller always displays the server result
+          // even if the ack arrives before or without the room broadcast.
+          if (res.data) {
+            handleIncomingDiceRollRef.current(res.data);
+          }
+        });
       return;
     }
 
@@ -739,10 +868,12 @@ export function App() {
     const rolled = randomDiceValue();
     setDisplayDice(rolled);
     setRollTrigger((n) => n + 1);
+    isRollingRef.current = true;
     setIsRolling(true);
     soundFx.diceRattle();
 
     schedule(() => {
+      isRollingRef.current = false;
       setIsRolling(false);
       const latest = gameRef.current;
       const rollColor = latest.currentTurn;
@@ -775,6 +906,8 @@ export function App() {
       if (res.autoMoveResult) {
         const mv = res.autoMoveResult;
         const fromPos = latest.tokens[rollColor][mv.move.tokenId].position;
+        isAnimatingRef.current = true;
+        setIsAnimating(true);
         setMatchStats((prev) => ({
           ...prev,
           endedAt: mv.gameWon ? Date.now() : prev.endedAt,
@@ -802,29 +935,43 @@ export function App() {
       }
       setGameState(res.state);
       lockRef.current = false;
-    }, 680);
+    }, DICE_ROLL_DURATION_MS);
   };
 
   const handleTokenClick = (tokenId: TokenId) => {
     soundFx.unlock();
-    if (lockRef.current || isRolling || isAnimating) return;
+    if (lockRef.current || isRollingRef.current || isAnimatingRef.current) return;
     const current = gameRef.current;
     if (current.status !== 'playing' || current.phase !== 'moving') return;
     if (!current.validMoves.includes(tokenId)) return;
 
     if (playMode === 'online') {
       if (current.currentTurn !== myColor) return;
+      const socket = socketRef.current;
+      if (!socket || !socket.connected) {
+        showToast('Reconnecting... please wait.', 1400, true);
+        return;
+      }
       lockRef.current = true;
-      socketRef.current?.emit(
-        'gotiMove',
-        { tokenId, eventId: makeEventId('move') },
-        (res: AckResult<GotiMovePayload>) => {
-          if (!res.ok) {
-            lockRef.current = false;
-            if (res.error) showToast(res.error, 1400, true);
-          }
-        },
-      );
+      const epoch = matchEpochRef.current;
+      socket
+        .timeout(SOCKET_ACK_TIMEOUT_MS)
+        .emit(
+          'gotiMove',
+          { tokenId, eventId: makeEventId('move') },
+          (err: Error | null, res?: AckResult<GotiMovePayload>) => {
+            if (epoch !== matchEpochRef.current) return;
+            if (err) {
+              lockRef.current = false;
+              showToast('Move request timed out. Try again.', 1400, true);
+              return;
+            }
+            if (!res?.ok) {
+              lockRef.current = false;
+              if (res?.error) showToast(res.error, 1400, true);
+            }
+          },
+        );
       return;
     }
 
@@ -888,8 +1035,15 @@ export function App() {
       socketRef.current?.emit('rematch');
       return;
     }
+    matchEpochRef.current += 1;
+    seenEventIdsRef.current.clear();
+    pendingSnapshotRef.current = null;
     clearScheduled();
     lockRef.current = false;
+    isRollingRef.current = false;
+    isAnimatingRef.current = false;
+    setIsRolling(false);
+    setIsAnimating(false);
     setDisplayOverrides({});
     setHoppingKey(null);
     setSlidingBackKeys(new Set());
@@ -900,8 +1054,15 @@ export function App() {
   };
 
   const handleBackHome = () => {
+    matchEpochRef.current += 1;
+    seenEventIdsRef.current.clear();
+    pendingSnapshotRef.current = null;
     clearScheduled();
     lockRef.current = false;
+    isRollingRef.current = false;
+    isAnimatingRef.current = false;
+    setIsRolling(false);
+    setIsAnimating(false);
     setChatOpen(false);
     setPopupMsg(null);
     setEmojiTrayOpen(false);
@@ -921,7 +1082,12 @@ export function App() {
   };
 
   const isMyTurn = playMode === 'demo' || gameState.currentTurn === myColor;
-  const canRoll = gameState.status === 'playing' && gameState.phase === 'rolling' && isMyTurn && !isAnimating;
+  const canRoll =
+    gameState.status === 'playing' &&
+    gameState.phase === 'rolling' &&
+    isMyTurn &&
+    !isRolling &&
+    !isAnimating;
   const canMove = gameState.status === 'playing' && gameState.phase === 'moving' && isMyTurn && !isRolling && !isAnimating;
 
   const blueName = players.blue?.name ?? 'Player 1';

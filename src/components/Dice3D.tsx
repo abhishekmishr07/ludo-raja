@@ -50,6 +50,9 @@ function getBounceOffsetY(t: number): number {
   return -3 * Math.sin(p * Math.PI);
 }
 
+/** Shared dice roll animation duration (0.8s — smooth, fast, within 0.8–1.2s target). */
+export const DICE_ROLL_DURATION_MS = 800;
+
 interface Dice3DProps {
   value: DiceValue;
   rollTrigger: number;
@@ -66,43 +69,50 @@ export function Dice3D({ value, rollTrigger, rolling, canRoll, currentTurn, onRo
     y: FACE_ANGLES[value].y,
     z: 0,
   });
+  const prevTriggerRef = useRef<number>(rollTrigger);
   const rafRef = useRef<number | null>(null);
 
   useEffect(() => {
     const cube = cubeRef.current;
     if (!cube) return;
 
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-
     const target = FACE_ANGLES[value];
+    const isNewRoll = rollTrigger > 0 && rollTrigger !== prevTriggerRef.current;
+    prevTriggerRef.current = rollTrigger;
 
-    // Initial mount / static sync
-    if (rollTrigger === 0) {
+    // Initial mount or static state sync (e.g. roomState / reconnect / rematch):
+    // snap directly to the exact authoritative server face with no phantom re-spin.
+    if (!isNewRoll) {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       rotRef.current = { x: target.x, y: target.y, z: 0 };
       cube.style.transform = `translate3d(0, 0, -30px) rotateX(${target.x}deg) rotateY(${target.y}deg) rotateZ(0deg)`;
       return;
+    }
+
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     }
 
     const startX = rotRef.current.x;
     const startY = rotRef.current.y;
     const startZ = rotRef.current.z;
 
-    // Spin 2 full 360° revolutions and land smoothly on the exact server dice face
+    // Spin 2 full 360° revolutions and land cleanly on the exact server dice face
     const baseNextX = Math.ceil(startX / 360) * 360 + 720;
     const baseNextY = Math.ceil(startY / 360) * 360 + 720;
     const endX = baseNextX + target.x;
     const endY = baseNextY + target.y;
     const endZ = Math.ceil(startZ / 360) * 360 + 360;
 
-    const DURATION_MS = 680;
     const startTime = performance.now();
 
     const tick = (now: number) => {
       const elapsed = now - startTime;
-      const t = Math.min(1, elapsed / DURATION_MS);
+      const t = Math.min(1, elapsed / DICE_ROLL_DURATION_MS);
       const e = easeOutCubic(t);
 
       const cx = startX + (endX - startX) * e;
@@ -111,6 +121,7 @@ export function Dice3D({ value, rollTrigger, rolling, canRoll, currentTurn, onRo
       const liftY = getBounceOffsetY(t);
       const scale = 1 + Math.sin(t * Math.PI) * 0.14;
 
+      rotRef.current = { x: cx, y: cy, z: cz };
       cube.style.transform = `translate3d(0, ${liftY.toFixed(1)}px, -30px) scale(${scale.toFixed(3)}) rotateX(${cx.toFixed(1)}deg) rotateY(${cy.toFixed(1)}deg) rotateZ(${cz.toFixed(1)}deg)`;
 
       if (t < 1) {
