@@ -85,6 +85,7 @@ export interface JoinRoomData {
   readonly color: PlayerColor;
   readonly sessionId: string;
   readonly snapshot: RoomSnapshot;
+  readonly rejoined?: boolean;
 }
 
 export const QUICK_EMOJIS = ['😂', '❤️', '🔥', '😭', '😮', '👏', '😎', '🙏'] as const;

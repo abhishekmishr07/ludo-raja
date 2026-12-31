@@ -45,6 +45,10 @@ interface RoomRecord {
     blue: PlayerInfo | null;
     yellow: PlayerInfo | null;
   };
+  activeSocketIds: {
+    blue: string | null;
+    yellow: string | null;
+  };
   config: GameConfig;
   game: GameState;
   stats: MatchStats;
@@ -146,7 +150,9 @@ function detachSocketFromCurrentRoom(socket: Socket, removeIfWaiting: boolean) {
   const room = rooms.get(meta.roomCode);
   if (room) {
     const player = room.players[meta.color];
-    if (player && player.sessionId === meta.sessionId) {
+    const isActiveSocket = room.activeSocketIds[meta.color] === socket.id;
+    if (player && player.sessionId === meta.sessionId && isActiveSocket) {
+      room.activeSocketIds[meta.color] = null;
       if (removeIfWaiting && room.status === 'waiting') {
         rooms.delete(room.code);
       } else {
@@ -158,6 +164,33 @@ function detachSocketFromCurrentRoom(socket: Socket, removeIfWaiting: boolean) {
   }
   socket.leave(meta.roomCode);
   socketMeta.set(socket, {});
+}
+
+function attachSocketToSeat(
+  socket: Socket,
+  room: RoomRecord,
+  color: PlayerColor,
+  sessionId: string,
+  incomingName?: string,
+): RoomSnapshot {
+  const existing = room.players[color]!;
+  const updatedName =
+    typeof incomingName === 'string' && incomingName.trim().length > 0
+      ? sanitizeName(incomingName, existing.name)
+      : existing.name;
+
+  room.players[color] = {
+    ...existing,
+    name: updatedName,
+    connected: true,
+    sessionId,
+  };
+  room.activeSocketIds[color] = socket.id;
+  room.updatedAt = Date.now();
+
+  socket.join(room.code);
+  socketMeta.set(socket, { roomCode: room.code, color, sessionId });
+  return toSnapshot(room);
 }
 
 // Cleanup stale rooms periodically
@@ -225,6 +258,10 @@ io.on('connection', (socket) => {
           blue: { color: 'blue', name, connected: true, sessionId },
           yellow: null,
         },
+        activeSocketIds: {
+          blue: socket.id,
+          yellow: null,
+        },
         config,
         game: createInitialGame({ startingPlayer: 'blue', now, status: 'waiting', config }),
         stats: createEmptyStats(now),
@@ -269,38 +306,62 @@ io.on('connection', (socket) => {
 
       if (room.players.blue?.sessionId === incomingSession) {
         detachSocketFromCurrentRoom(socket, false);
-        room.players.blue = {
-          ...room.players.blue,
-          connected: true,
-          name: sanitizeName(payload?.name, room.players.blue.name),
-        };
-        room.updatedAt = Date.now();
-        socket.join(code);
-        socketMeta.set(socket, { roomCode: code, color: 'blue', sessionId: incomingSession });
-        const snapshot = toSnapshot(room);
-        ack?.({ ok: true, data: { code, color: 'blue', sessionId: incomingSession, snapshot } });
+        const snapshot = attachSocketToSeat(socket, room, 'blue', incomingSession, payload?.name);
+        ack?.({ ok: true, data: { code, color: 'blue', sessionId: incomingSession, snapshot, rejoined: true } });
         io.to(code).emit('roomState', snapshot);
         return;
       }
       if (room.players.yellow?.sessionId === incomingSession) {
         detachSocketFromCurrentRoom(socket, false);
-        room.players.yellow = {
-          ...room.players.yellow,
-          connected: true,
-          name: sanitizeName(payload?.name, room.players.yellow.name),
-        };
-        room.updatedAt = Date.now();
-        socket.join(code);
-        socketMeta.set(socket, { roomCode: code, color: 'yellow', sessionId: incomingSession });
-        const snapshot = toSnapshot(room);
-        ack?.({ ok: true, data: { code, color: 'yellow', sessionId: incomingSession, snapshot } });
+        const snapshot = attachSocketToSeat(socket, room, 'yellow', incomingSession, payload?.name);
+        ack?.({ ok: true, data: { code, color: 'yellow', sessionId: incomingSession, snapshot, rejoined: true } });
         io.to(code).emit('roomState', snapshot);
         return;
       }
 
       if (room.players.yellow !== null) {
-        ack?.({ ok: false, error: 'Room is already full (2/2 players).' });
-        return;
+        // Allow mid-game (or finished) rejoin via room code if a seat is currently disconnected,
+        // even from a closed/new tab, refreshed browser, or another device.
+        const blue = room.players.blue;
+        const yellow = room.players.yellow;
+        const blueOffline = blue !== null && !blue.connected;
+        const yellowOffline = yellow !== null && !yellow.connected;
+
+        if (!blueOffline && !yellowOffline) {
+          ack?.({ ok: false, error: 'Room is already full (2/2 players active).' });
+          return;
+        }
+
+        let targetColor: PlayerColor | null = null;
+        if (blueOffline && !yellowOffline) {
+          targetColor = 'blue';
+        } else if (yellowOffline && !blueOffline) {
+          targetColor = 'yellow';
+        } else if (blue && yellow) {
+          const cleanName = typeof payload?.name === 'string' ? payload.name.trim().toLowerCase() : '';
+          const matchBlue = cleanName.length > 0 && blue.name.trim().toLowerCase() === cleanName;
+          const matchYellow = cleanName.length > 0 && yellow.name.trim().toLowerCase() === cleanName;
+          if (matchBlue && !matchYellow) targetColor = 'blue';
+          else if (matchYellow && !matchBlue) targetColor = 'yellow';
+          else {
+            ack?.({
+              ok: false,
+              error: `Both players disconnected. Enter your exact name (${blue.name} or ${yellow.name}) to rejoin.`,
+            });
+            return;
+          }
+        }
+
+        if (targetColor) {
+          detachSocketFromCurrentRoom(socket, false);
+          const snapshot = attachSocketToSeat(socket, room, targetColor, incomingSession, payload?.name);
+          ack?.({
+            ok: true,
+            data: { code, color: targetColor, sessionId: incomingSession, snapshot, rejoined: true },
+          });
+          io.to(code).emit('roomState', snapshot);
+          return;
+        }
       }
 
       detachSocketFromCurrentRoom(socket, true);
@@ -308,6 +369,7 @@ io.on('connection', (socket) => {
       const now = Date.now();
       const name = sanitizeName(payload?.name, 'Player 2');
       room.players.yellow = { color: 'yellow', name, connected: true, sessionId: incomingSession };
+      room.activeSocketIds.yellow = socket.id;
       room.status = 'playing';
       room.game = createInitialGame({
         startingPlayer: 'blue',
@@ -322,7 +384,7 @@ io.on('connection', (socket) => {
       socketMeta.set(socket, { roomCode: code, color: 'yellow', sessionId: incomingSession });
 
       const snapshot = toSnapshot(room);
-      ack?.({ ok: true, data: { code, color: 'yellow', sessionId: incomingSession, snapshot } });
+      ack?.({ ok: true, data: { code, color: 'yellow', sessionId: incomingSession, snapshot, rejoined: false } });
       io.to(code).emit('roomState', snapshot);
     },
   );
@@ -351,13 +413,9 @@ io.on('connection', (socket) => {
         return;
       }
 
-      room.players[matchedColor] = { ...room.players[matchedColor]!, connected: true };
-      room.updatedAt = Date.now();
-      socket.join(code);
-      socketMeta.set(socket, { roomCode: code, color: matchedColor, sessionId });
-
-      const snapshot = toSnapshot(room);
-      ack?.({ ok: true, data: { code, color: matchedColor, sessionId, snapshot } });
+      detachSocketFromCurrentRoom(socket, false);
+      const snapshot = attachSocketToSeat(socket, room, matchedColor, sessionId);
+      ack?.({ ok: true, data: { code, color: matchedColor, sessionId, snapshot, rejoined: true } });
       io.to(code).emit('roomState', snapshot);
     },
   );

@@ -289,7 +289,7 @@ export function App() {
           setHoppingKey(tokenKey);
           setHopSeq((s) => s + 1);
           spawnBoardFx(color, tokenId, pos, 'ripple');
-          soundFx.stepTick();
+          soundFx.stepTick(idx);
           idx += 1;
           schedule(stepNext, 220);
           return;
@@ -633,17 +633,27 @@ export function App() {
 
     socket.emit(
       'joinRoom',
-      { code: clean, name: myName.trim() || 'Player 2', sessionId: sessionIdRef.current },
+      { code: clean, name: myName.trim(), sessionId: sessionIdRef.current },
       (res: AckResult<JoinRoomData>) => {
         setBusy(false);
         if (!res.ok || !res.data) {
           setErrorMsg(res.error ?? 'Unable to join room.');
           return;
         }
+        clearScheduled();
+        lockRef.current = false;
+        setIsRolling(false);
+        setIsAnimating(false);
+        setCaptureCeleb(null);
+        setDisplayOverrides({});
+        setHoppingKey(null);
+        setSlidingBackKeys(new Set());
         setRoomCode(res.data.code);
         setMyColor(res.data.color);
         setPlayers(res.data.snapshot.players);
         setGameState(res.data.snapshot.game);
+        if (res.data.snapshot.stats) setMatchStats(res.data.snapshot.stats);
+        if (res.data.snapshot.game.diceValue) setDisplayDice(res.data.snapshot.game.diceValue);
         setMessages([...res.data.snapshot.messages]);
         setUnreadChat(false);
         setPopupMsg(null);
@@ -652,7 +662,12 @@ export function App() {
         } catch {
           // ignore
         }
+        viewRef.current = 'game';
         setView('game');
+        if (res.data.rejoined) {
+          soundFx.playerJoined();
+          showToast('Rejoined match!', 1500);
+        }
       },
     );
   };
@@ -699,6 +714,7 @@ export function App() {
   };
 
   const handleRollDice = () => {
+    soundFx.unlock();
     if (lockRef.current || isRolling || isAnimating) return;
     const current = gameRef.current;
     if (current.status !== 'playing' || current.phase !== 'rolling') return;
@@ -790,6 +806,7 @@ export function App() {
   };
 
   const handleTokenClick = (tokenId: TokenId) => {
+    soundFx.unlock();
     if (lockRef.current || isRolling || isAnimating) return;
     const current = gameRef.current;
     if (current.status !== 'playing' || current.phase !== 'moving') return;
@@ -1130,6 +1147,9 @@ export function App() {
                       onChange={(e) => setJoinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                       placeholder="000000"
                     />
+                    <span style={{ fontSize: '0.72rem', opacity: 0.72, textAlign: 'center', marginTop: 4 }}>
+                      Disconnected mid-game? Enter the same room code to rejoin.
+                    </span>
                   </div>
 
                   <button
