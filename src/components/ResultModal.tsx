@@ -12,6 +12,7 @@ interface ResultModalProps {
   yellowName: string;
   blueHome: number;
   yellowHome: number;
+  requiredHome?: number;
   totalTurns: number;
   stats: MatchStats;
   onRematch: () => void;
@@ -35,6 +36,7 @@ export function ResultModal({
   yellowName,
   blueHome,
   yellowHome,
+  requiredHome = 4,
   totalTurns,
   stats,
   onRematch,
@@ -90,7 +92,7 @@ export function ResultModal({
         </div>
         <h2 className="win-title">{winnerName} Wins!</h2>
         <p className="win-sub">
-          {isLocalWinner ? 'All 4 gotis reached Home!' : 'Better luck in the rematch!'}
+          {isLocalWinner ? `Reached Home with ${requiredHome} gotis!` : 'Better luck in the rematch!'}
         </p>
 
         {/* Detailed Authoritative Match Statistics */}
@@ -107,7 +109,7 @@ export function ResultModal({
               <span className="sb-dot blue" />
               <span className="sb-name">{blueName}</span>
             </span>
-            <span>{blueHome}/4</span>
+            <span>{blueHome}/{requiredHome}</span>
             <span>{stats.blue.sixes}</span>
             <span>{stats.blue.captures}</span>
             <span>{stats.blue.rolls}</span>
@@ -117,7 +119,7 @@ export function ResultModal({
               <span className="sb-dot yellow" />
               <span className="sb-name">{yellowName}</span>
             </span>
-            <span>{yellowHome}/4</span>
+            <span>{yellowHome}/{requiredHome}</span>
             <span>{stats.yellow.sixes}</span>
             <span>{stats.yellow.captures}</span>
             <span>{stats.yellow.rolls}</span>

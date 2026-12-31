@@ -59,10 +59,11 @@ interface Dice3DProps {
   rolling: boolean;
   canRoll: boolean;
   currentTurn: PlayerColor;
+  sixGlow?: boolean;
   onRoll: () => void;
 }
 
-export function Dice3D({ value, rollTrigger, rolling, canRoll, currentTurn, onRoll }: Dice3DProps) {
+export function Dice3D({ value, rollTrigger, rolling, canRoll, currentTurn, sixGlow = false, onRoll }: Dice3DProps) {
   const cubeRef = useRef<HTMLDivElement | null>(null);
   const rotRef = useRef<{ x: number; y: number; z: number }>({
     x: FACE_ANGLES[value].x,
@@ -148,7 +149,7 @@ export function Dice3D({ value, rollTrigger, rolling, canRoll, currentTurn, onRo
       type="button"
       onClick={onRoll}
       disabled={!canRoll || rolling}
-      className={`dice-well well-${currentTurn} ${canRoll && !rolling ? `ready ready-${currentTurn}` : ''}`}
+      className={`dice-well well-${currentTurn} ${canRoll && !rolling ? `ready ready-${currentTurn}` : ''} ${sixGlow ? 'six-glow' : ''}`}
       aria-label={canRoll ? `Roll dice for ${currentTurn}` : `Dice shows ${value}`}
     >
       <div className="dice3d-scene">

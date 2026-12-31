@@ -434,6 +434,37 @@ body,
   box-shadow: 0 0 14px rgba(240, 185, 77, 0.4);
 }
 
+/* Golden celebration glow when a 6 is rolled */
+.player-chip.six-glow {
+  border-color: #ffe066 !important;
+  box-shadow: 0 0 22px rgba(255, 214, 70, 0.72), inset 0 0 12px rgba(255, 214, 70, 0.18) !important;
+  animation: sixCardPulse 0.65s ease-in-out infinite alternate;
+}
+
+@keyframes sixCardPulse {
+  from { transform: scale(1); }
+  to { transform: scale(1.03); }
+}
+
+.chip-timer-bar-track {
+  width: 100%;
+  height: 3.5px;
+  margin-top: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.chip-timer-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.22s linear;
+}
+
+.chip-timer-bar-fill.blue { background: linear-gradient(90deg, #5886c6, #7ec8ff); }
+.chip-timer-bar-fill.yellow { background: linear-gradient(90deg, #d89b1e, #ffe066); }
+.chip-timer-bar-fill.urgent { background: linear-gradient(90deg, #ef4444, #fb923c); }
+
 .avatar-ring-wrap {
   position: relative;
   width: 44px;
@@ -687,10 +718,27 @@ body,
   border: 2.5px solid #1e73e8;
 }
 
-.fx-capture-ring {
+.fx-capture-group {
+  position: absolute;
   width: 7.5%;
   height: 7.5%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.fx-capture-ring {
+  width: 100%;
+  height: 100%;
   border: 3.5px solid #f7c600;
+}
+
+.fx-spark {
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  pointer-events: none;
+  box-shadow: 0 0 6px rgba(255, 225, 105, 0.9);
 }
 
 .fx-home-burst {
@@ -725,12 +773,12 @@ body,
 /* Captured pin pops up, arcs & slides smoothly back to home pad */
 .pin-btn.sliding-back {
   transition:
-    left 0.44s cubic-bezier(0.32, -0.18, 0.25, 1.05),
-    top 0.44s cubic-bezier(0.32, -0.18, 0.25, 1.05);
+    left 0.36s cubic-bezier(0.32, -0.18, 0.25, 1.05),
+    top 0.36s cubic-bezier(0.32, -0.18, 0.25, 1.05);
 }
 
 .pin-btn.sliding-back .pin-body-wrap {
-  animation: pinCapturedArc 0.44s ease-in-out;
+  animation: pinCapturedArc 0.36s ease-in-out;
 }
 
 @keyframes pinCapturedArc {
@@ -821,12 +869,12 @@ body,
 
 /* Snappy, clear box-by-box stride walk (220ms/box sweet spot!) */
 .pin-btn.hopping .pin-body-wrap {
-  animation: pinProWalk 0.2s cubic-bezier(0.28, 0.84, 0.42, 1);
+  animation: pinProWalk 0.13s cubic-bezier(0.28, 0.84, 0.42, 1);
   filter: drop-shadow(0 8px 6px rgba(15, 23, 42, 0.34));
 }
 
 .pin-btn.hopping .pin-anchor-ring {
-  animation: walkShadowShrink 0.2s ease-in-out;
+  animation: walkShadowShrink 0.13s ease-in-out;
 }
 
 @keyframes pinProWalk {
@@ -953,6 +1001,17 @@ body,
   border-color: var(--yellow-soft);
   box-shadow: 0 0 18px rgba(240, 185, 77, 0.48);
   animation: diceBreathe 1.2s ease-in-out infinite;
+}
+
+.dice-well.six-glow {
+  border-color: #ffe066 !important;
+  box-shadow: 0 0 28px rgba(255, 214, 70, 0.9), 0 0 52px rgba(255, 184, 0, 0.48) !important;
+  animation: sixDicePulse 0.52s ease-in-out infinite alternate !important;
+}
+
+@keyframes sixDicePulse {
+  from { transform: scale(1); }
+  to { transform: scale(1.09); }
 }
 
 @keyframes diceBreathe {
@@ -1768,10 +1827,48 @@ body,
   color: #7e8ea5;
   font-family: var(--font-body);
   font-size: 0.74rem;
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
-  padding: 2px 8px;
-  flex-shrink: 0;
+}
+
+.home-quick-actions {
+  position: relative;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-top: 4px;
+}
+
+.game-mode-pills {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(11, 16, 30, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.mode-pill-btn {
+  height: 32px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-family: var(--font-body);
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mode-pill-btn.active {
+  background: linear-gradient(180deg, rgba(255, 223, 112, 0.24), rgba(240, 182, 43, 0.16));
+  color: #ffe285;
+  box-shadow: inset 0 0 0 1px rgba(235, 194, 88, 0.45);
 }
 
 .home-demo-link:hover { color: #e8c264; }

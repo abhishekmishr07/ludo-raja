@@ -10,16 +10,18 @@ import {
   applyMove,
   createInitialGame,
   getFinishedCount,
+  handleTimeout,
   isValidDiceValue,
   resetForRematch,
   rollDice,
   type GameConfig,
+  type GameMode,
   type GameState,
   type MatchStats,
   type PlayerColor,
   type TokenId,
 } from '../src/game/index.ts';
-import { rollFairDice } from './dice.ts';
+import { rollSmartServerDice } from './dice.ts';
 import type {
   AckResult,
   ChatMessage,
@@ -205,6 +207,112 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
+// Authoritative 15-second turn timer: auto-rolls and auto-moves when time expires
+setInterval(() => {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    if (room.status !== 'playing' || room.game.status !== 'playing') continue;
+    if (now < room.game.turnExpiresAt) continue;
+
+    const color = room.game.currentTurn;
+    try {
+      const rolledVal =
+        room.game.phase === 'rolling' ? rollSmartServerDice(color, room.game) : undefined;
+      const timeoutRes = handleTimeout(room.game, rolledVal, { now });
+      room.game = timeoutRes.state;
+      room.updatedAt = now;
+
+      if (timeoutRes.rollResult && rolledVal !== undefined) {
+        const pStats = room.stats[color];
+        room.stats = {
+          ...room.stats,
+          [color]: {
+            ...pStats,
+            rolls: pStats.rolls + 1,
+            sixes: pStats.sixes + (rolledVal === 6 ? 1 : 0),
+          },
+        };
+      }
+
+      if (timeoutRes.moveResult) {
+        const mv = timeoutRes.moveResult;
+        const pStats = room.stats[color];
+        room.stats = {
+          ...room.stats,
+          endedAt: mv.gameWon ? now : room.stats.endedAt,
+          [color]: {
+            ...pStats,
+            captures: pStats.captures + mv.move.captures.length,
+            completed: getFinishedCount(mv.state, color),
+          },
+        };
+        if (mv.gameWon) {
+          room.status = 'finished';
+        }
+      }
+
+      const eventId = generateId('tmo');
+      if (timeoutRes.rollResult) {
+        const mv = timeoutRes.moveResult;
+        const lastMove = mv?.state.lastEvent?.type === 'move' ? mv.state.lastEvent : null;
+        const autoMove: GotiMovePayload | null = mv
+          ? {
+              eventId: generateId('tmv'),
+              player: color,
+              tokenId: mv.move.tokenId,
+              from: mv.move.from,
+              to: mv.move.to,
+              pathPositions: lastMove ? lastMove.pathPositions : [mv.move.to],
+              captured: mv.move.captures,
+              reachesHome: mv.move.reachesHome,
+              grantsExtraTurn: mv.move.grantsExtraTurn,
+              gameWon: mv.gameWon,
+              autoPlayed: true,
+              nextState: mv.state,
+              stats: room.stats,
+            }
+          : null;
+
+        const payload: DiceRollPayload = {
+          eventId,
+          player: color,
+          diceValue: timeoutRes.rollResult.diceValue,
+          validMoves: timeoutRes.rollResult.validMoves,
+          captureOpportunities: timeoutRes.rollResult.captureOpportunities,
+          tripleSixCancelled: timeoutRes.rollResult.tripleSixCancelled,
+          turnPassed: timeoutRes.rollResult.turnPassed,
+          shouldAutoPlayTokenId: timeoutRes.rollResult.shouldAutoPlayTokenId,
+          autoMove,
+          nextState: mv ? mv.state : timeoutRes.rollResult.state,
+          stats: room.stats,
+        };
+        io.to(room.code).emit('diceRoll', payload);
+      } else if (timeoutRes.moveResult) {
+        const mv = timeoutRes.moveResult;
+        const lastMove = mv.state.lastEvent?.type === 'move' ? mv.state.lastEvent : null;
+        const movePayload: GotiMovePayload = {
+          eventId,
+          player: color,
+          tokenId: mv.move.tokenId,
+          from: mv.move.from,
+          to: mv.move.to,
+          pathPositions: lastMove ? lastMove.pathPositions : [mv.move.to],
+          captured: mv.move.captures,
+          reachesHome: mv.move.reachesHome,
+          grantsExtraTurn: mv.move.grantsExtraTurn,
+          gameWon: mv.gameWon,
+          autoPlayed: true,
+          nextState: mv.state,
+          stats: room.stats,
+        };
+        io.to(room.code).emit('gotiMove', movePayload);
+      }
+    } catch {
+      // Ignore transient state transitions
+    }
+  }
+}, 500).unref();
+
 const app = express();
 app.use(express.json());
 
@@ -236,7 +344,7 @@ io.on('connection', (socket) => {
   socket.on(
     'createRoom',
     (
-      payload: { name?: string; sessionId?: string; protectSameColorBlock?: boolean },
+      payload: { name?: string; sessionId?: string; protectSameColorBlock?: boolean; gameMode?: GameMode },
       ack?: (res: AckResult<JoinRoomData>) => void,
     ) => {
       detachSocketFromCurrentRoom(socket, true);
@@ -248,7 +356,9 @@ io.on('connection', (socket) => {
           : generateId('sess');
       const name = sanitizeName(payload?.name, 'Player 1');
       const now = Date.now();
+      const gameMode: GameMode = payload?.gameMode === 'quick' ? 'quick' : 'classic';
       const config: GameConfig = {
+        gameMode,
         protectSameColorBlock: Boolean(payload?.protectSameColorBlock),
       };
 
@@ -458,7 +568,7 @@ io.on('connection', (socket) => {
 
       try {
         const now = Date.now();
-        const diceValue = rollFairDice();
+        const diceValue = rollSmartServerDice(color, room.game);
         const result = rollDice(room.game, diceValue, { now, autoPlaySingleMove: true });
 
         if (!isValidDiceValue(result.diceValue) || result.diceValue !== diceValue || result.state.diceValue !== diceValue) {

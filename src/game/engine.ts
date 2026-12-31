@@ -9,6 +9,7 @@ import {
   HOME_POSITION,
   MAX_CONSECUTIVE_SIXES,
   PLAYER_COLORS,
+  QUICK_MODE_TOKENS_TO_WIN,
   START_POSITION,
   TOKENS_PER_PLAYER,
   TURN_DURATION_MS,
@@ -17,6 +18,7 @@ import {
   GameRuleError,
   type DiceValue,
   type GameConfig,
+  type GameMode,
   type GameState,
   type MoveOption,
   type MoveResult,
@@ -29,13 +31,18 @@ import {
   type WinReason,
 } from './types';
 
-function createPlayerTokens(color: PlayerColor): PlayerTokens {
+function createPlayerTokens(color: PlayerColor, gameMode: GameMode = 'classic'): PlayerTokens {
+  const firstPos = gameMode === 'quick' ? START_POSITION : BASE_POSITION;
   return [
-    { id: 0, color, position: BASE_POSITION },
+    { id: 0, color, position: firstPos },
     { id: 1, color, position: BASE_POSITION },
     { id: 2, color, position: BASE_POSITION },
     { id: 3, color, position: BASE_POSITION },
   ];
+}
+
+export function getRequiredHomeCount(state: Pick<GameState, 'config'>): number {
+  return state.config?.gameMode === 'quick' ? QUICK_MODE_TOKENS_TO_WIN : TOKENS_PER_PLAYER;
 }
 
 export function isValidDiceValue(value: number): value is DiceValue {
@@ -55,6 +62,11 @@ export function createInitialGame(options?: {
   const startingPlayer = options?.startingPlayer ?? 'blue';
   const now = options?.now ?? 0;
   const status = options?.status ?? 'playing';
+  const config: GameConfig = {
+    gameMode: options?.config?.gameMode ?? 'classic',
+    protectSameColorBlock: options?.config?.protectSameColorBlock ?? false,
+  };
+  const mode = config.gameMode ?? 'classic';
 
   return {
     status,
@@ -62,10 +74,11 @@ export function createInitialGame(options?: {
     currentTurn: startingPlayer,
     diceValue: null,
     consecutiveSixes: 0,
+    turnsWithoutSix: { blue: 0, yellow: 0 },
     validMoves: [],
     tokens: {
-      blue: createPlayerTokens('blue'),
-      yellow: createPlayerTokens('yellow'),
+      blue: createPlayerTokens('blue', mode),
+      yellow: createPlayerTokens('yellow', mode),
     },
     winner: null,
     winReason: null,
@@ -73,7 +86,7 @@ export function createInitialGame(options?: {
     turnExpiresAt: now + TURN_DURATION_MS,
     lastEvent: null,
     moveCount: 0,
-    config: options?.config ?? { protectSameColorBlock: false },
+    config,
   };
 }
 
@@ -95,7 +108,7 @@ export function getFinishedCount(state: GameState, color: PlayerColor): number {
 }
 
 export function hasPlayerWon(state: GameState, color: PlayerColor): boolean {
-  return getFinishedCount(state, color) === TOKENS_PER_PLAYER;
+  return getFinishedCount(state, color) >= getRequiredHomeCount(state);
 }
 
 export function computeValidMoveOptions(
@@ -226,6 +239,12 @@ export function rollDice(
   const player = state.currentTurn;
   const nextPlayer = getOpponent(player);
   const newConsecutiveSixes = diceValue === 6 ? state.consecutiveSixes + 1 : 0;
+  const prevNoSix = state.turnsWithoutSix ?? { blue: 0, yellow: 0 };
+  const nextTurnsWithoutSix: Record<PlayerColor, number> = {
+    blue: prevNoSix.blue,
+    yellow: prevNoSix.yellow,
+    [player]: diceValue === 6 ? 0 : prevNoSix[player] + 1,
+  };
 
   // Rule: Three 6s in a row — third is cancelled and turn passes
   if (newConsecutiveSixes >= MAX_CONSECUTIVE_SIXES) {
@@ -235,6 +254,7 @@ export function rollDice(
       currentTurn: nextPlayer,
       diceValue: 6,
       consecutiveSixes: 0,
+      turnsWithoutSix: nextTurnsWithoutSix,
       validMoves: [],
       turnNumber: state.turnNumber + 1,
       turnExpiresAt: now + TURN_DURATION_MS,
@@ -270,6 +290,7 @@ export function rollDice(
       currentTurn: nextPlayer,
       diceValue,
       consecutiveSixes: 0,
+      turnsWithoutSix: nextTurnsWithoutSix,
       validMoves: [],
       turnNumber: state.turnNumber + 1,
       turnExpiresAt: now + TURN_DURATION_MS,
@@ -300,6 +321,7 @@ export function rollDice(
     phase: 'moving',
     diceValue,
     consecutiveSixes: newConsecutiveSixes,
+    turnsWithoutSix: nextTurnsWithoutSix,
     validMoves: validTokenIds,
     turnExpiresAt: now + TURN_DURATION_MS,
     lastEvent: {
@@ -399,7 +421,8 @@ export function applyMove(
     yellow: player === 'yellow' ? updatedPlayerTokens : updatedOpponentTokens,
   };
 
-  const gameWon = updatedPlayerTokens.every((t) => t.position === HOME_POSITION);
+  const finishedCount = updatedPlayerTokens.filter((t) => t.position === HOME_POSITION).length;
+  const gameWon = finishedCount >= getRequiredHomeCount(state);
 
   if (gameWon) {
     const wonState: GameState = {

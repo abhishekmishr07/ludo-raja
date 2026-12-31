@@ -13,16 +13,23 @@ import {
 } from 'lucide-react';
 import {
   BASE_POSITION,
+  BOT_THINK_DELAY_MS,
   TURN_DURATION_MS,
   applyMove,
+  computeValidMoveOptions,
   createInitialGame,
   getFinishedCount,
+  getRequiredHomeCount,
+  getSmartDiceRoll,
   getStepPathPositions,
   getTokenCoord,
+  handleTimeout,
   isValidDiceValue,
+  pickBestBotMove,
   resetForRematch,
   rollDice,
   type DiceValue,
+  type GameMode,
   type GameState,
   type MatchStats,
   type PlayerColor,
@@ -49,7 +56,7 @@ import { ResultModal } from './components/ResultModal';
 import { soundFx } from './utils/sounds';
 
 type ViewMode = 'home' | 'create_lobby' | 'join_form' | 'game';
-type PlayMode = 'online' | 'demo';
+type PlayMode = 'online' | 'demo' | 'bot';
 
 const SESSION_KEY = 'ludo_raja_session_v2';
 const LAST_ROOM_KEY = 'ludo_raja_last_room_v2';
@@ -69,20 +76,16 @@ function getOrCreateSessionId(): string {
   }
 }
 
-const UINT32_MAX_MULTIPLE_OF_6 = 4_294_967_292; // floor(2^32 / 6) * 6 (zero modulo bias)
-
-/** Unbiased CSPRNG dice roll used ONLY in offline Demo mode. Online mode always uses server crypto.randomInt(1, 7). */
-function randomDiceValue(): DiceValue {
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    const arr = new Uint32Array(1);
-    let sample: number;
-    do {
-      crypto.getRandomValues(arr);
-      sample = arr[0]!;
-    } while (sample >= UINT32_MAX_MULTIPLE_OF_6);
-    return ((sample % 6) + 1) as DiceValue;
-  }
-  return (Math.floor(Math.random() * 6) + 1) as DiceValue;
+/** Dynamic weighted dice roll used in offline Demo & Bot modes (online uses server rollSmartServerDice). */
+function rollLocalSmartDice(color: PlayerColor, state: GameState): DiceValue {
+  return getSmartDiceRoll(
+    {
+      color,
+      tokens: state.tokens[color],
+      turnsWithoutSix: state.turnsWithoutSix?.[color] ?? 0,
+    },
+    state,
+  );
 }
 
 const MAX_SEEN_EVENT_IDS = 200;
@@ -158,7 +161,9 @@ export function App() {
   });
   const [gameState, setGameState] = useState<GameState>(() => createInitialGame({ now: Date.now() }));
   const [matchStats, setMatchStats] = useState<MatchStats>(() => createInitialStats(Date.now()));
+  const [gameMode, setGameMode] = useState<GameMode>('classic');
   const [protectBlocks, setProtectBlocks] = useState(false);
+  const [sixGlowPlayer, setSixGlowPlayer] = useState<PlayerColor | null>(null);
   const [captureCeleb, setCaptureCeleb] = useState<CaptureCelebrationInfo | null>(null);
   const celebSeqRef = useRef(1);
   const [volume, setVolume] = useState(0.85);
@@ -279,7 +284,17 @@ export function App() {
     [schedule],
   );
 
-  // Visual turn timer ring (purely visual readout; never alters game rules or server state)
+  const triggerSixGlow = useCallback(
+    (color: PlayerColor) => {
+      setSixGlowPlayer(color);
+      schedule(() => {
+        setSixGlowPlayer((prev) => (prev === color ? null : prev));
+      }, 1350);
+    },
+    [schedule],
+  );
+
+  // Visual turn timer ring & countdown bar (auto-roll/auto-move runs on server for online, locally for demo/bot)
   useEffect(() => {
     if (view !== 'game' || gameState.status !== 'playing') return;
     const update = () => {
@@ -287,7 +302,7 @@ export function App() {
       setSecondsLeft(Math.ceil(rem / 1000));
     };
     update();
-    const id = window.setInterval(update, 250);
+    const id = window.setInterval(update, 200);
     return () => window.clearInterval(id);
   }, [view, gameState.status, gameState.turnExpiresAt]);
 
@@ -333,7 +348,7 @@ export function App() {
           spawnBoardFx(color, tokenId, pos, 'ripple');
           soundFx.stepTick(idx);
           idx += 1;
-          schedule(stepNext, 220);
+          schedule(stepNext, 135);
           return;
         }
 
@@ -368,13 +383,13 @@ export function App() {
             lockRef.current = false;
             flushPendingSnapshot();
             if (gameWon) {
-              if (playModeRef.current === 'online' && nextState.winner !== myColorRef.current) {
+              if ((playModeRef.current === 'online' || playModeRef.current === 'bot') && nextState.winner !== myColorRef.current) {
                 soundFx.defeatSting();
               } else {
                 soundFx.winFanfare();
               }
             }
-          }, 420);
+          }, 360);
           return;
         }
 
@@ -397,7 +412,7 @@ export function App() {
           lockRef.current = false;
           flushPendingSnapshot();
           if (gameWon) {
-            if (playModeRef.current === 'online' && nextState.winner !== myColorRef.current) {
+            if ((playModeRef.current === 'online' || playModeRef.current === 'bot') && nextState.winner !== myColorRef.current) {
               soundFx.defeatSting();
             } else {
               soundFx.winFanfare();
@@ -465,6 +480,7 @@ export function App() {
         }
         if (payload.diceValue === 6) {
           soundFx.six();
+          triggerSixGlow(payload.player);
         }
         // No pre-move capture spoiler! Players spot captures themselves; celebration triggers after cutting.
         if (payload.autoMove) {
@@ -485,7 +501,7 @@ export function App() {
               mv.nextState,
               true,
             );
-          }, 220);
+          }, 180);
           return;
         }
         setGameState(payload.nextState);
@@ -493,7 +509,7 @@ export function App() {
         flushPendingSnapshot();
       }, DICE_ROLL_DURATION_MS);
     },
-    [flushPendingSnapshot, markEventSeen, playMoveAnimation, schedule, showToast],
+    [flushPendingSnapshot, markEventSeen, playMoveAnimation, schedule, showToast, triggerSixGlow],
   );
 
   const handleIncomingDiceRollRef = useRef(handleIncomingDiceRoll);
@@ -685,7 +701,7 @@ export function App() {
 
     socket.emit(
       'createRoom',
-      { name: effectiveName, sessionId: sessionIdRef.current, protectSameColorBlock: protectBlocks },
+      { name: effectiveName, sessionId: sessionIdRef.current, protectSameColorBlock: protectBlocks, gameMode },
       (res: AckResult<JoinRoomData>) => {
         setBusy(false);
         if (!res.ok || !res.data) {
@@ -777,7 +793,7 @@ export function App() {
     );
   };
 
-  const handleStartDemo = () => {
+  const startLocalGame = (mode: 'demo' | 'bot') => {
     matchEpochRef.current += 1;
     seenEventIdsRef.current.clear();
     pendingSnapshotRef.current = null;
@@ -787,20 +803,21 @@ export function App() {
     isAnimatingRef.current = false;
     setIsRolling(false);
     setIsAnimating(false);
-    setPlayMode('demo');
+    setSixGlowPlayer(null);
+    setPlayMode(mode);
     setErrorMsg(null);
     setMyColor('blue');
-    setRoomCode('DEMO2P');
+    setRoomCode(mode === 'bot' ? (gameMode === 'quick' ? 'BOT · Q' : 'VS BOT') : gameMode === 'quick' ? 'DEMO · Q' : 'DEMO2P');
     setPlayers({
       blue: { color: 'blue', name: myName.trim() || 'Player 1', connected: true },
-      yellow: { color: 'yellow', name: 'Player 2', connected: true },
+      yellow: { color: 'yellow', name: mode === 'bot' ? 'Ludo Bot 🤖' : 'Player 2', connected: true },
     });
     const now = Date.now();
     setGameState(
       createInitialGame({
         startingPlayer: 'blue',
         now,
-        config: { protectSameColorBlock: protectBlocks },
+        config: { gameMode, protectSameColorBlock: protectBlocks },
       }),
     );
     setMatchStats(createInitialStats(now));
@@ -814,6 +831,9 @@ export function App() {
     setConfirmLeaveOpen(false);
     setView('game');
   };
+
+  const handleStartDemo = () => startLocalGame('demo');
+  const handleStartBot = () => startLocalGame('bot');
 
   const handleCopyCode = async () => {
     try {
@@ -865,7 +885,8 @@ export function App() {
     }
 
     lockRef.current = true;
-    const rolled = randomDiceValue();
+    const rollColor = current.currentTurn;
+    const rolled = rollLocalSmartDice(rollColor, current);
     setDisplayDice(rolled);
     setRollTrigger((n) => n + 1);
     isRollingRef.current = true;
@@ -876,7 +897,6 @@ export function App() {
       isRollingRef.current = false;
       setIsRolling(false);
       const latest = gameRef.current;
-      const rollColor = latest.currentTurn;
       const res = rollDice(latest, rolled, { now: Date.now(), autoPlaySingleMove: true });
 
       setMatchStats((prev) => ({
@@ -901,7 +921,10 @@ export function App() {
         lockRef.current = false;
         return;
       }
-      if (rolled === 6) soundFx.six();
+      if (rolled === 6) {
+        soundFx.six();
+        triggerSixGlow(rollColor);
+      }
 
       if (res.autoMoveResult) {
         const mv = res.autoMoveResult;
@@ -930,13 +953,191 @@ export function App() {
             mv.state,
             true,
           );
-        }, 220);
+        }, 180);
         return;
       }
       setGameState(res.state);
       lockRef.current = false;
     }, DICE_ROLL_DURATION_MS);
   };
+
+  // Keep latest roll/move runners in refs for Bot AI and 15s auto-timeout effects
+  const executeLocalRoll = useCallback(
+    (timedOut = false) => {
+      if (lockRef.current || isRollingRef.current || isAnimatingRef.current) return;
+      const latest = gameRef.current;
+      if (latest.status !== 'playing' || latest.phase !== 'rolling') return;
+      lockRef.current = true;
+      const rollColor = latest.currentTurn;
+      const rolled = rollLocalSmartDice(rollColor, latest);
+      setDisplayDice(rolled);
+      setRollTrigger((n) => n + 1);
+      isRollingRef.current = true;
+      setIsRolling(true);
+      soundFx.diceRattle();
+      if (timedOut) showToast('Time up — auto rolled', 1200, true);
+
+      schedule(() => {
+        isRollingRef.current = false;
+        setIsRolling(false);
+        const curr = gameRef.current;
+        const timeoutRes = timedOut
+          ? handleTimeout(curr, rolled, { now: Date.now() })
+          : { state: curr, rollResult: rollDice(curr, rolled, { now: Date.now(), autoPlaySingleMove: true }), moveResult: null };
+
+        setMatchStats((prev) => ({
+          ...prev,
+          [rollColor]: {
+            ...prev[rollColor],
+            rolls: prev[rollColor].rolls + 1,
+            sixes: prev[rollColor].sixes + (rolled === 6 ? 1 : 0),
+          },
+        }));
+
+        const rRes = timeoutRes.rollResult;
+        if (!rRes) {
+          lockRef.current = false;
+          return;
+        }
+        if (rRes.tripleSixCancelled) {
+          soundFx.tripleCancel();
+          setGameState(rRes.state);
+          showToast('Three 6s — turn passed', 1700, true);
+          lockRef.current = false;
+          return;
+        }
+        if (rRes.turnPassed) {
+          setGameState(rRes.state);
+          showToast('No move — turn passed', 1100);
+          lockRef.current = false;
+          return;
+        }
+        if (rolled === 6) {
+          soundFx.six();
+          triggerSixGlow(rollColor);
+        }
+
+        const mv = timedOut ? timeoutRes.moveResult : rRes.autoMoveResult;
+        if (mv) {
+          const fromPos = curr.tokens[rollColor][mv.move.tokenId].position;
+          isAnimatingRef.current = true;
+          setIsAnimating(true);
+          setMatchStats((prev) => ({
+            ...prev,
+            endedAt: mv.gameWon ? Date.now() : prev.endedAt,
+            [rollColor]: {
+              ...prev[rollColor],
+              captures: prev[rollColor].captures + mv.move.captures.length,
+              completed: getFinishedCount(mv.state, rollColor),
+            },
+          }));
+          schedule(() => {
+            playMoveAnimation(
+              rollColor,
+              mv.move.tokenId,
+              fromPos,
+              mv.move.to,
+              mv.move.captures,
+              mv.move.reachesHome,
+              mv.move.grantsExtraTurn,
+              mv.gameWon,
+              mv.state,
+              true,
+            );
+          }, 180);
+          return;
+        }
+        setGameState(rRes.state);
+        lockRef.current = false;
+      }, DICE_ROLL_DURATION_MS);
+    },
+    [playMoveAnimation, schedule, showToast, triggerSixGlow],
+  );
+
+  const executeLocalTokenMove = useCallback(
+    (tokenId: TokenId, autoPlayed = false) => {
+      if (lockRef.current || isRollingRef.current || isAnimatingRef.current) return;
+      const current = gameRef.current;
+      if (current.status !== 'playing' || current.phase !== 'moving') return;
+      if (!current.validMoves.includes(tokenId)) return;
+
+      lockRef.current = true;
+      const mover = current.currentTurn;
+      const movedToken = current.tokens[mover][tokenId];
+      const moveRes = applyMove(current, tokenId, { now: Date.now(), autoPlayed });
+      setMatchStats((prev) => ({
+        ...prev,
+        endedAt: moveRes.gameWon ? Date.now() : prev.endedAt,
+        [mover]: {
+          ...prev[mover],
+          captures: prev[mover].captures + moveRes.move.captures.length,
+          completed: getFinishedCount(moveRes.state, mover),
+        },
+      }));
+      playMoveAnimation(
+        mover,
+        tokenId,
+        movedToken.position,
+        moveRes.move.to,
+        moveRes.move.captures,
+        moveRes.move.reachesHome,
+        moveRes.move.grantsExtraTurn,
+        moveRes.gameWon,
+        moveRes.state,
+        autoPlayed,
+      );
+    },
+    [playMoveAnimation],
+  );
+
+  // Intelligent Bot AI turn loop (600ms natural thinking delay + heuristic scoring engine)
+  useEffect(() => {
+    if (view !== 'game' || playMode !== 'bot' || gameState.status !== 'playing') return;
+    if (gameState.currentTurn !== 'yellow') return;
+    if (isRolling || isAnimating || lockRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      const latest = gameRef.current;
+      if (latest.status !== 'playing' || latest.currentTurn !== 'yellow') return;
+      if (isRollingRef.current || isAnimatingRef.current || lockRef.current) return;
+
+      if (latest.phase === 'rolling') {
+        executeLocalRoll(false);
+      } else if (latest.phase === 'moving' && latest.diceValue !== null) {
+        const options = computeValidMoveOptions(latest, 'yellow', latest.diceValue);
+        if (options.length > 0) {
+          const bestMove = pickBestBotMove(latest, options, 'yellow');
+          executeLocalTokenMove(bestMove.tokenId, false);
+        }
+      }
+    }, BOT_THINK_DELAY_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [view, playMode, gameState.status, gameState.currentTurn, gameState.phase, gameState.turnNumber, gameState.diceValue, isRolling, isAnimating, executeLocalRoll, executeLocalTokenMove]);
+
+  // Local 15-second turn auto-timeout (auto-roll / auto-move) for Demo & Bot modes
+  useEffect(() => {
+    if (view !== 'game' || playMode === 'online' || gameState.status !== 'playing') return;
+    const remaining = Math.max(0, gameState.turnExpiresAt - Date.now());
+    const timer = window.setTimeout(() => {
+      const latest = gameRef.current;
+      if (latest.status !== 'playing' || Date.now() < latest.turnExpiresAt) return;
+      if (isRollingRef.current || isAnimatingRef.current || lockRef.current) return;
+
+      if (latest.phase === 'rolling') {
+        executeLocalRoll(true);
+      } else if (latest.phase === 'moving' && latest.diceValue !== null) {
+        const options = computeValidMoveOptions(latest, latest.currentTurn, latest.diceValue);
+        if (options.length > 0) {
+          const best = pickBestBotMove(latest, options, latest.currentTurn);
+          showToast('Time up — auto moved', 1100, true);
+          executeLocalTokenMove(best.tokenId, true);
+        }
+      }
+    }, remaining + 80);
+
+    return () => window.clearTimeout(timer);
+  }, [view, playMode, gameState.status, gameState.phase, gameState.turnExpiresAt, gameState.currentTurn, isRolling, isAnimating, executeLocalRoll, executeLocalTokenMove, showToast]);
 
   const handleTokenClick = (tokenId: TokenId) => {
     soundFx.unlock();
@@ -1047,7 +1248,13 @@ export function App() {
     setDisplayOverrides({});
     setHoppingKey(null);
     setSlidingBackKeys(new Set());
-    setGameState(resetForRematch(gameState.winner, { now: Date.now(), config: { protectSameColorBlock: protectBlocks } }));
+    setGameState(
+      resetForRematch(gameState.winner, {
+        now: Date.now(),
+        config: { gameMode, protectSameColorBlock: protectBlocks },
+      }),
+    );
+    setSixGlowPlayer(null);
     setMatchStats(createInitialStats(Date.now()));
     setCaptureCeleb(null);
     soundFx.rematchChime();
@@ -1067,6 +1274,7 @@ export function App() {
     setPopupMsg(null);
     setEmojiTrayOpen(false);
     setConfirmLeaveOpen(false);
+    setSixGlowPlayer(null);
     setErrorMsg(null);
     setReconnecting(false);
     setToast(null);
@@ -1081,7 +1289,8 @@ export function App() {
     setView('home');
   };
 
-  const isMyTurn = playMode === 'demo' || gameState.currentTurn === myColor;
+  const isMyTurn =
+    playMode === 'demo' || (playMode === 'bot' ? gameState.currentTurn === 'blue' : gameState.currentTurn === myColor);
   const canRoll =
     gameState.status === 'playing' &&
     gameState.phase === 'rolling' &&
@@ -1094,7 +1303,9 @@ export function App() {
   const yellowName = players.yellow?.name ?? 'Player 2';
   const blueHome = getFinishedCount(gameState, 'blue');
   const yellowHome = getFinishedCount(gameState, 'yellow');
+  const requiredHome = getRequiredHomeCount(gameState);
   const timerProgress = secondsLeft / (TURN_DURATION_MS / 1000);
+  const isTimerUrgent = secondsLeft <= 4 && gameState.status === 'playing';
 
   // Every player ALWAYS sees their OWN home yard & card at BOTTOM-LEFT,
   // and their opponent's home yard & card at TOP-RIGHT!
@@ -1126,7 +1337,9 @@ export function App() {
           ? gameState.phase === 'moving'
             ? 'Aapki baari · Goti chuno'
             : 'Aapki baari'
-          : 'Dost ki baari';
+          : playMode === 'bot'
+            ? 'Bot soch raha hai...'
+            : 'Dost ki baari';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -1203,6 +1416,23 @@ export function App() {
                     />
                   </div>
 
+                  <div className="game-mode-pills" role="group" aria-label="Game mode">
+                    <button
+                      type="button"
+                      className={`mode-pill-btn ${gameMode === 'classic' ? 'active' : ''}`}
+                      onClick={() => setGameMode('classic')}
+                    >
+                      Classic (4 Goti)
+                    </button>
+                    <button
+                      type="button"
+                      className={`mode-pill-btn ${gameMode === 'quick' ? 'active' : ''}`}
+                      onClick={() => setGameMode('quick')}
+                    >
+                      ⚡ Quick (2 Home)
+                    </button>
+                  </div>
+
                   {errorMsg && <div className="error-pill">{errorMsg}</div>}
 
                   <button type="button" className="btn-create-gold" onClick={handleCreateRoom} disabled={busy}>
@@ -1223,9 +1453,14 @@ export function App() {
                   </button>
                 </motion.div>
 
-                <button type="button" className="home-demo-link" onClick={handleStartDemo}>
-                  Quick Demo · Same Phone
-                </button>
+                <div className="home-quick-actions">
+                  <button type="button" className="home-demo-link" onClick={handleStartBot}>
+                    🤖 Play vs Bot
+                  </button>
+                  <button type="button" className="home-demo-link" onClick={handleStartDemo}>
+                    Quick Demo · 2P
+                  </button>
+                </div>
               </motion.main>
             )}
 
@@ -1385,8 +1620,12 @@ export function App() {
                   <button
                     type="button"
                     className="hdr-btn"
-                    onClick={() => setSoundMenuOpen((v) => !v)}
-                    aria-label="Sound settings"
+                    onClick={() => {
+                      setMuted((m) => !m);
+                      setSoundMenuOpen(false);
+                    }}
+                    aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+                    title={muted ? 'Unmute' : 'Mute'}
                   >
                     {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                   </button>
@@ -1432,7 +1671,11 @@ export function App() {
 
                 {/* 2. Opponent Card — adjacent to TOP-RIGHT opponent yard */}
                 <div className="corner-row top-right">
-                  <div className={`player-chip mirrored ${gameState.currentTurn === opponentColor ? `active-${opponentColor}` : ''}`}>
+                  <div
+                    className={`player-chip mirrored ${
+                      gameState.currentTurn === opponentColor ? `active-${opponentColor}` : ''
+                    } ${sixGlowPlayer === opponentColor ? 'six-glow' : ''}`}
+                  >
                     <AvatarWithTimer
                       color={opponentColor}
                       name={oppDisplayName}
@@ -1441,14 +1684,22 @@ export function App() {
                     />
                     <div className="chip-info">
                       <span className="chip-name">{oppDisplayName}</span>
-                      <div className="chip-dots" aria-label={`${oppHomeCount} of 4 home`}>
+                      <div className="chip-dots" aria-label={`${oppHomeCount} of ${requiredHome} home`}>
                         {gameState.status === 'playing' && gameState.currentTurn === opponentColor && (
                           <span className="chip-timer-sec">{secondsLeft}s</span>
                         )}
-                        {[0, 1, 2, 3].map((i) => (
+                        {Array.from({ length: requiredHome }).map((_, i) => (
                           <span key={i} className={`home-dot ${i < oppHomeCount ? `done-${opponentColor}` : ''}`} />
                         ))}
                       </div>
+                      {gameState.status === 'playing' && gameState.currentTurn === opponentColor && (
+                        <div className="chip-timer-bar-track" aria-hidden="true">
+                          <div
+                            className={`chip-timer-bar-fill ${isTimerUrgent ? 'urgent' : opponentColor}`}
+                            style={{ width: `${Math.max(0, Math.min(100, timerProgress * 100))}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1473,7 +1724,11 @@ export function App() {
 
                 {/* 4. Your Card — adjacent to BOTTOM-LEFT own yard */}
                 <div className="corner-row bottom-left">
-                  <div className={`player-chip ${gameState.currentTurn === viewerColor ? `active-${viewerColor}` : ''}`}>
+                  <div
+                    className={`player-chip ${
+                      gameState.currentTurn === viewerColor ? `active-${viewerColor}` : ''
+                    } ${sixGlowPlayer === viewerColor ? 'six-glow' : ''}`}
+                  >
                     <AvatarWithTimer
                       color={viewerColor}
                       name={myDisplayName}
@@ -1482,14 +1737,22 @@ export function App() {
                     />
                     <div className="chip-info">
                       <span className="chip-name">{myDisplayName}</span>
-                      <div className="chip-dots" aria-label={`${myHomeCount} of 4 home`}>
-                        {[0, 1, 2, 3].map((i) => (
+                      <div className="chip-dots" aria-label={`${myHomeCount} of ${requiredHome} home`}>
+                        {Array.from({ length: requiredHome }).map((_, i) => (
                           <span key={i} className={`home-dot ${i < myHomeCount ? `done-${viewerColor}` : ''}`} />
                         ))}
                         {gameState.status === 'playing' && gameState.currentTurn === viewerColor && (
                           <span className="chip-timer-sec">{secondsLeft}s</span>
                         )}
                       </div>
+                      {gameState.status === 'playing' && gameState.currentTurn === viewerColor && (
+                        <div className="chip-timer-bar-track" aria-hidden="true">
+                          <div
+                            className={`chip-timer-bar-fill ${isTimerUrgent ? 'urgent' : viewerColor}`}
+                            style={{ width: `${Math.max(0, Math.min(100, timerProgress * 100))}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1559,6 +1822,7 @@ export function App() {
                       rolling={isRolling}
                       canRoll={canRoll}
                       currentTurn={gameState.currentTurn}
+                      sixGlow={sixGlowPlayer !== null}
                       onRoll={handleRollDice}
                     />
                   </div>
@@ -1627,6 +1891,7 @@ export function App() {
                 yellowName={yellowName}
                 blueHome={blueHome}
                 yellowHome={yellowHome}
+                requiredHome={requiredHome}
                 totalTurns={gameState.turnNumber}
                 stats={matchStats}
                 onRematch={handleRematch}

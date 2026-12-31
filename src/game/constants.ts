@@ -13,9 +13,11 @@ export const HOME_STRETCH_END = 55;
 export const HOME_POSITION = 56; // Center home (exact roll required)
 
 export const TOKENS_PER_PLAYER = 4;
+export const QUICK_MODE_TOKENS_TO_WIN = 2;
 export const MAX_CONSECUTIVE_SIXES = 3;
 
-export const TURN_DURATION_MS = 30_000;
+export const TURN_DURATION_MS = 15_000;
+export const BOT_THINK_DELAY_MS = 600;
 export const DISCONNECT_TIMEOUT_MS = 60_000;
 
 export const PLAYER_COLORS: readonly PlayerColor[] = ['blue', 'yellow'] as const;

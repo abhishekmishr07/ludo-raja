@@ -2,11 +2,14 @@ export type PlayerColor = 'blue' | 'yellow';
 export type DiceValue = 1 | 2 | 3 | 4 | 5 | 6;
 export type TokenId = 0 | 1 | 2 | 3;
 
+export type GameMode = 'classic' | 'quick';
 export type GameStatus = 'waiting' | 'playing' | 'finished';
 export type TurnPhase = 'rolling' | 'moving' | 'finished';
 export type WinReason = 'completed' | 'opponent_timeout' | 'forfeit';
 
 export interface GameConfig {
+  /** 'classic' = all 4 tokens start in base & 4 home wins. 'quick' = 1 token starts out & 2 home wins. */
+  readonly gameMode?: GameMode;
   /** When true, 2+ stacked same-colour tokens on a non-safe cell form a protected block */
   readonly protectSameColorBlock?: boolean;
 }
@@ -113,6 +116,7 @@ export interface GameState {
   readonly currentTurn: PlayerColor;
   readonly diceValue: DiceValue | null;
   readonly consecutiveSixes: number;
+  readonly turnsWithoutSix?: Readonly<Record<PlayerColor, number>>;
   readonly validMoves: readonly TokenId[];
   readonly tokens: Readonly<Record<PlayerColor, PlayerTokens>>;
   readonly winner: PlayerColor | null;

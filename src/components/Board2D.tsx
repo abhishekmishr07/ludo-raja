@@ -393,16 +393,41 @@ export function Board2D({
               const leftPct = (vc.col + 0.5) * CELL_PCT;
               const topPct = (vc.row + 0.5) * CELL_PCT;
               if (fx.kind === 'capture') {
+                const sparkAngles = [0, 45, 90, 135, 180, 225, 270, 315];
                 return (
-                  <motion.span
-                    key={fx.id}
-                    className="fx-capture-ring"
-                    style={{ left: `${leftPct}%`, top: `${topPct}%`, borderColor: fx.color }}
-                    initial={{ scale: 0.2, opacity: 1 }}
-                    animate={{ scale: 2.3, opacity: 0 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.45, ease: 'easeOut' }}
-                  />
+                  <div key={fx.id} className="fx-capture-group" style={{ left: `${leftPct}%`, top: `${topPct}%` }}>
+                    <motion.span
+                      className="fx-capture-ring"
+                      style={{ left: '50%', top: '50%', borderColor: fx.color }}
+                      initial={{ scale: 0.2, opacity: 1 }}
+                      animate={{ scale: 2.5, opacity: 0 }}
+                      exit={{ opacity: 0 }}
+                      transition={{ duration: 0.48, ease: 'easeOut' }}
+                    />
+                    {sparkAngles.map((deg, idx) => {
+                      const rad = (deg * Math.PI) / 180;
+                      const dist = idx % 2 === 0 ? 34 : 26;
+                      return (
+                        <motion.span
+                          key={deg}
+                          className="fx-spark"
+                          style={{
+                            left: '50%',
+                            top: '50%',
+                            background: idx % 2 === 0 ? '#FFE169' : fx.color,
+                          }}
+                          initial={{ x: -3, y: -3, scale: 1.1, opacity: 1 }}
+                          animate={{
+                            x: Math.cos(rad) * dist - 3,
+                            y: Math.sin(rad) * dist - 3,
+                            scale: 0.15,
+                            opacity: 0,
+                          }}
+                          transition={{ duration: 0.46, ease: 'easeOut' }}
+                        />
+                      );
+                    })}
+                  </div>
                 );
               }
               if (fx.kind === 'home') {
