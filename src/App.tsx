@@ -21,7 +21,6 @@ import {
   getTokenCoord,
   resetForRematch,
   rollDice,
-  type CaptureOpportunity,
   type DiceValue,
   type GameState,
   type MatchStats,
@@ -40,7 +39,7 @@ import {
 } from './shared/protocol';
 import { Logo } from './components/Logo';
 import { Board2D, type BoardEffect } from './components/Board2D';
-import { CapturePopup } from './components/CapturePopup';
+import { CaptureCelebration, type CaptureCelebrationInfo } from './components/CaptureCelebration';
 import { Dice3D } from './components/Dice3D';
 import { ChatDrawer } from './components/ChatDrawer';
 import { ChatPopup } from './components/ChatPopup';
@@ -149,8 +148,8 @@ export function App() {
   const [gameState, setGameState] = useState<GameState>(() => createInitialGame({ now: Date.now() }));
   const [matchStats, setMatchStats] = useState<MatchStats>(() => createInitialStats(Date.now()));
   const [protectBlocks, setProtectBlocks] = useState(false);
-  const [captureOpportunities, setCaptureOpportunities] = useState<CaptureOpportunity[]>([]);
-  const [capturePopupOpen, setCapturePopupOpen] = useState(false);
+  const [captureCeleb, setCaptureCeleb] = useState<CaptureCelebrationInfo | null>(null);
+  const celebSeqRef = useRef(1);
   const [volume, setVolume] = useState(0.85);
   const [soundMenuOpen, setSoundMenuOpen] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -198,6 +197,8 @@ export function App() {
   const gameRef = useRef(gameState);
   gameRef.current = gameState;
   const lockRef = useRef(false);
+  const playersRef = useRef(players);
+  playersRef.current = players;
   const timersRef = useRef<number[]>([]);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -290,7 +291,7 @@ export function App() {
           spawnBoardFx(color, tokenId, pos, 'ripple');
           soundFx.stepTick();
           idx += 1;
-          schedule(stepNext, 420);
+          schedule(stepNext, 220);
           return;
         }
 
@@ -298,6 +299,12 @@ export function App() {
           soundFx.capturePop();
           setBoardShake(true);
           spawnBoardFx(color, tokenId, to, 'capture');
+          const celebId = celebSeqRef.current++;
+          const attackerName = playersRef.current[color]?.name ?? color;
+          setCaptureCeleb({ id: celebId, attackerName, attackerColor: color, count: captured.length });
+          schedule(() => {
+            setCaptureCeleb((prev) => (prev?.id === celebId ? null : prev));
+          }, 1550);
           const slideSet = new Set(captured.map((c) => `${c.color}:${c.tokenId}`));
           setSlidingBackKeys(slideSet);
           setDisplayOverrides((prev) => {
@@ -308,7 +315,7 @@ export function App() {
             return next;
           });
           showToast('Captured! Bonus turn', 1500);
-          schedule(() => setBoardShake(false), 320);
+          schedule(() => setBoardShake(false), 300);
           schedule(() => {
             setSlidingBackKeys(new Set());
             setDisplayOverrides({});
@@ -323,7 +330,7 @@ export function App() {
                 soundFx.winFanfare();
               }
             }
-          }, 500);
+          }, 420);
           return;
         }
 
@@ -451,8 +458,6 @@ export function App() {
       if (playModeRef.current !== 'online') return;
       lockRef.current = true;
       setIsRolling(true);
-      setCapturePopupOpen(false);
-      setCaptureOpportunities([]);
       setDisplayDice(payload.diceValue);
       setRollTrigger((n) => n + 1);
       if (payload.stats) setMatchStats(payload.stats);
@@ -476,19 +481,7 @@ export function App() {
         if (payload.diceValue === 6) {
           soundFx.six();
         }
-        // UNIVERSAL CAPTURE DETECTION (works for dice 1, 2, 3, 4, 5 & 6!)
-        if (payload.captureOpportunities && payload.captureOpportunities.length > 0) {
-          setCaptureOpportunities([...payload.captureOpportunities]);
-          setGameState(payload.nextState);
-          if (payload.player === myColorRef.current) {
-            soundFx.captureWarning();
-            setCapturePopupOpen(true);
-          } else {
-            showToast('Watch out — capture chance!', 1800, true);
-          }
-          lockRef.current = false;
-          return;
-        }
+        // No pre-move capture spoiler! Players spot captures themselves; celebration triggers after cutting.
         if (payload.autoMove) {
           const mv = payload.autoMove;
           if (mv.stats) setMatchStats(mv.stats);
@@ -505,19 +498,17 @@ export function App() {
               mv.nextState,
               true,
             );
-          }, 450);
+          }, 220);
           return;
         }
         setGameState(payload.nextState);
         lockRef.current = false;
-      }, 720);
+      }, 680);
     });
 
     socket.on('gotiMove', (payload: GotiMovePayload) => {
       if (playModeRef.current !== 'online') return;
       lockRef.current = true;
-      setCapturePopupOpen(false);
-      setCaptureOpportunities([]);
       if (payload.stats) setMatchStats(payload.stats);
       playMoveAnimation(
         payload.player,
@@ -556,8 +547,7 @@ export function App() {
       lockRef.current = false;
       setIsRolling(false);
       setIsAnimating(false);
-      setCapturePopupOpen(false);
-      setCaptureOpportunities([]);
+      setCaptureCeleb(null);
       setDisplayOverrides({});
       setHoppingKey(null);
       setSlidingBackKeys(new Set());
@@ -610,8 +600,7 @@ export function App() {
         setMessages([]);
         setUnreadChat(false);
         setPopupMsg(null);
-        setCaptureOpportunities([]);
-        setCapturePopupOpen(false);
+        setCaptureCeleb(null);
         try {
           sessionStorage.setItem(LAST_ROOM_KEY, res.data.code);
         } catch {
@@ -688,8 +677,7 @@ export function App() {
       }),
     );
     setMatchStats(createInitialStats(now));
-    setCaptureOpportunities([]);
-    setCapturePopupOpen(false);
+    setCaptureCeleb(null);
     setMessages([]);
     setUnreadChat(false);
     setPopupMsg(null);
@@ -733,8 +721,6 @@ export function App() {
 
     lockRef.current = true;
     const rolled = randomDiceValue();
-    setCapturePopupOpen(false);
-    setCaptureOpportunities([]);
     setDisplayDice(rolled);
     setRollTrigger((n) => n + 1);
     setIsRolling(true);
@@ -770,16 +756,6 @@ export function App() {
       }
       if (rolled === 6) soundFx.six();
 
-      // UNIVERSAL CAPTURE DETECTION in Demo Mode too!
-      if (res.captureOpportunities.length > 0) {
-        soundFx.captureWarning();
-        setCaptureOpportunities([...res.captureOpportunities]);
-        setCapturePopupOpen(true);
-        setGameState(res.state);
-        lockRef.current = false;
-        return;
-      }
-
       if (res.autoMoveResult) {
         const mv = res.autoMoveResult;
         const fromPos = latest.tokens[rollColor][mv.move.tokenId].position;
@@ -805,12 +781,12 @@ export function App() {
             mv.state,
             true,
           );
-        }, 450);
+        }, 220);
         return;
       }
       setGameState(res.state);
       lockRef.current = false;
-    }, 720);
+    }, 680);
   };
 
   const handleTokenClick = (tokenId: TokenId) => {
@@ -822,8 +798,6 @@ export function App() {
     if (playMode === 'online') {
       if (current.currentTurn !== myColor) return;
       lockRef.current = true;
-      setCapturePopupOpen(false);
-      setCaptureOpportunities([]);
       socketRef.current?.emit(
         'gotiMove',
         { tokenId, eventId: makeEventId('move') },
@@ -838,8 +812,6 @@ export function App() {
     }
 
     lockRef.current = true;
-    setCapturePopupOpen(false);
-    setCaptureOpportunities([]);
     const mover = current.currentTurn;
     const movedToken = current.tokens[mover][tokenId];
     const moveRes = applyMove(current, tokenId, { now: Date.now() });
@@ -906,8 +878,7 @@ export function App() {
     setSlidingBackKeys(new Set());
     setGameState(resetForRematch(gameState.winner, { now: Date.now(), config: { protectSameColorBlock: protectBlocks } }));
     setMatchStats(createInitialStats(Date.now()));
-    setCaptureOpportunities([]);
-    setCapturePopupOpen(false);
+    setCaptureCeleb(null);
     soundFx.rematchChime();
   };
 
@@ -1302,7 +1273,6 @@ export function App() {
                     tokens={gameState.tokens}
                     displayOverrides={displayOverrides}
                     validMoves={gameState.validMoves}
-                    captureTokenIds={captureOpportunities.map((o) => o.tokenId)}
                     currentTurn={gameState.currentTurn}
                     viewerColor={viewerColor}
                     canMove={canMove}
@@ -1459,14 +1429,7 @@ export function App() {
             )}
           </AnimatePresence>
 
-          <CapturePopup
-            open={view === 'game' && capturePopupOpen && captureOpportunities.length > 0}
-            opportunities={captureOpportunities}
-            attackerName={gameState.currentTurn === 'blue' ? blueName : yellowName}
-            opponentName={gameState.currentTurn === 'blue' ? yellowName : blueName}
-            onSelectStrike={(tokenId) => handleTokenClick(tokenId)}
-            onViewBoard={() => setCapturePopupOpen(false)}
-          />
+          <CaptureCelebration info={view === 'game' ? captureCeleb : null} />
 
           <AnimatePresence>
             {view === 'game' && gameState.status === 'finished' && gameState.winner && (

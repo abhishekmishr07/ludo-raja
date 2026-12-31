@@ -181,15 +181,13 @@ export function getMoveOption(state: GameState, tokenId: TokenId): MoveOption | 
 
 /**
  * Smart auto-move selector:
- * - NEVER auto-moves when ANY capture opportunity exists, so the player sees the
- *   premium Capture Opportunity popup and chooses their strike intentionally!
- * - If exactly 1 valid non-capture move exists -> auto-move that token.
- * - If ALL valid non-capture moves start from the exact same spot (e.g. all in base on 6)
+ * - If exactly 1 valid move exists -> auto-move that token.
+ * - If ALL valid moves start from the exact same spot (e.g. all in base on 6)
  *   -> auto-move the 1st token automatically.
+ * (No capture-leak: never gives away whether a roll contains a capture before moving.)
  */
 export function getAutoPlayTokenId(validOptions: readonly MoveOption[]): TokenId | null {
   if (validOptions.length === 0) return null;
-  if (validOptions.some((opt) => opt.captures.length > 0)) return null;
   if (validOptions.length === 1) return validOptions[0]!.tokenId;
   const firstFrom = validOptions[0]!.from;
   const allSameSpot = validOptions.every((opt) => opt.from === firstFrom);

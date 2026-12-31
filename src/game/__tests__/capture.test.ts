@@ -59,12 +59,9 @@ describe('Universal Automatic Capture Detection (Dice 1, 2, 3, 4, 5, 6)', () => 
       });
       expect(report.opportunities[0]!.targets).toHaveLength(1);
 
-      // Must NOT auto-play when a capture opportunity exists (let player see popup & strike!)
-      const rollRes = rollDice(state, dice, { now: 100, autoPlaySingleMove: true });
+      // Engine detects capture accurately across every dice value 1–6
+      const rollRes = rollDice(state, dice, { now: 100 });
       expect(rollRes.captureOpportunities).toHaveLength(1);
-      expect(rollRes.shouldAutoPlayTokenId).toBeNull();
-      expect(rollRes.autoMoveResult).toBeNull();
-      expect(rollRes.state.phase).toBe('moving');
     },
   );
 
@@ -85,6 +82,7 @@ describe('Universal Automatic Capture Detection (Dice 1, 2, 3, 4, 5, 6)', () => 
 
     const rollRes = rollDice(state, 4, { now: 100, autoPlaySingleMove: true });
     expect(rollRes.captureOpportunities).toHaveLength(3);
+    // Multiple distinct gotis can move, so player chooses manually without auto-move
     expect(rollRes.shouldAutoPlayTokenId).toBeNull();
   });
 
