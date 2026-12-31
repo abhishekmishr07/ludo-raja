@@ -46,7 +46,7 @@ interface Board2DProps {
   onTokenClick: (tokenId: TokenId) => void;
 }
 
-export const TOKEN_STEP_DURATION_MS = 152;
+export const TOKEN_STEP_DURATION_MS = 150;
 const CELL_PCT = 100 / BOARD_SIZE;
 
 /**
@@ -86,22 +86,22 @@ function getStackOffset(index: number, total: number): { dx: number; dy: number;
   if (total <= 1) return { dx: 0, dy: 0, scale: 1 };
   if (total === 2) {
     const offsets = [
-      { dx: -1.65, dy: 0 },
-      { dx: 1.65, dy: 0 },
+      { dx: -1.7, dy: 0 },
+      { dx: 1.7, dy: 0 },
     ];
-    return { ...offsets[index]!, scale: 0.7 };
+    return { ...offsets[index]!, scale: 0.68 };
   }
   if (total === 3) {
     const offsets = [
-      { dx: 0, dy: -1.5 },
-      { dx: -1.65, dy: 0.85 },
-      { dx: 1.65, dy: 0.85 },
+      { dx: 0, dy: -1.55 },
+      { dx: -1.7, dy: 0.85 },
+      { dx: 1.7, dy: 0.85 },
     ];
-    return { ...offsets[index]!, scale: 0.66 };
+    return { ...offsets[index]!, scale: 0.64 };
   }
-  const col = index % 2 === 0 ? -1.55 : 1.55;
+  const col = index % 2 === 0 ? -1.6 : 1.6;
   const row = index < 2 ? -1.3 : 1.2;
-  return { dx: col, dy: row, scale: 0.62 };
+  return { dx: col, dy: row, scale: 0.6 };
 }
 
 function getFinishedCoord(color: PlayerColor, tokenId: TokenId, viewerColor: PlayerColor): GridCoord {
@@ -128,59 +128,106 @@ function ClassicStar({ color = '#64748B', size = '64%' }: { color?: string; size
   );
 }
 
-/** Iconic white-shelled teardrop map-pin goti */
+/** Sculpted 3D glossy acrylic pawn goti matching the 3D ivory dice lighting */
 function TeardropPinGoti({ color }: { color: PlayerColor }) {
-  const coreGradId = color === 'blue' ? 'pinBlueCore' : 'pinYellowCore';
-  const shellGradId = `pinShell_${color}`;
-  const cTop = color === 'blue' ? '#6CC4FF' : '#FFE84D';
-  const cMid = color === 'blue' ? '#1E7BF0' : '#F5B800';
-  const cBot = color === 'blue' ? '#0E48A8' : '#C27A00';
-  const cRim = color === 'blue' ? '#0C3B87' : '#965B00';
+  const bodyGradId = `pawnBody_${color}`;
+  const headGradId = `pawnHead_${color}`;
+  const shellGradId = `pawnShell_${color}`;
+  const cSpec = color === 'blue' ? '#9EE0FF' : '#FFF499';
+  const cTop = color === 'blue' ? '#38A2FF' : '#FFD82E';
+  const cMid = color === 'blue' ? '#1565D8' : '#E89B00';
+  const cBot = color === 'blue' ? '#0A337A' : '#8F5000';
+  const cRim = color === 'blue' ? '#082557' : '#633500';
+  const cBounce = color === 'blue' ? 'rgba(130, 210, 255, 0.55)' : 'rgba(255, 232, 130, 0.6)';
 
   return (
     <svg viewBox="0 0 40 50" className="pin-svg" aria-hidden="true">
       <defs>
-        <linearGradient id={shellGradId} x1="0%" y1="0%" x2="100%" y2="100%">
+        <linearGradient id={shellGradId} x1="15%" y1="0%" x2="85%" y2="100%">
           <stop offset="0%" stopColor="#FFFFFF" />
-          <stop offset="68%" stopColor="#F1F5F9" />
-          <stop offset="100%" stopColor="#CBD5E1" />
+          <stop offset="55%" stopColor="#F1F5F9" />
+          <stop offset="88%" stopColor="#CBD5E1" />
+          <stop offset="100%" stopColor="#94A3B8" />
         </linearGradient>
-        <radialGradient id={coreGradId} cx="35%" cy="28%" r="72%">
-          <stop offset="0%" stopColor={cTop} />
-          <stop offset="48%" stopColor={cMid} />
+        <radialGradient id={bodyGradId} cx="34%" cy="28%" r="76%">
+          <stop offset="0%" stopColor={cSpec} />
+          <stop offset="28%" stopColor={cTop} />
+          <stop offset="68%" stopColor={cMid} />
+          <stop offset="100%" stopColor={cBot} />
+        </radialGradient>
+        <radialGradient id={headGradId} cx="32%" cy="24%" r="74%">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.92" />
+          <stop offset="20%" stopColor={cSpec} />
+          <stop offset="52%" stopColor={cTop} />
+          <stop offset="86%" stopColor={cMid} />
           <stop offset="100%" stopColor={cBot} />
         </radialGradient>
       </defs>
 
+      {/* Beveled acrylic foot skirt */}
+      <ellipse cx="20" cy="43.2" rx="11.8" ry="4.4" fill={`url(#${shellGradId})`} stroke="#0F172A" strokeWidth="1.9" />
+      <ellipse cx="20" cy="42.4" rx="9.4" ry="2.9" fill={`url(#${bodyGradId})`} stroke={cRim} strokeWidth="0.9" />
+
+      {/* Tapered sculpted glossy pawn waist */}
       <path
-        d="M20 44 C18.4 44 6.5 29.2 6.5 18.2 C6.5 10.6 12.6 4.5 20 4.5 C27.4 4.5 33.5 10.6 33.5 18.2 C33.5 29.2 21.6 44 20 44 Z"
-        fill={`url(#${shellGradId})`}
-        stroke="#1E293B"
-        strokeWidth="2.1"
+        d="M11.6 42.1 C12.4 33.8 14.8 28.4 15.8 25.0 L24.2 25.0 C25.2 28.4 27.6 33.8 28.4 42.1 C25.8 43.9 14.2 43.9 11.6 42.1 Z"
+        fill={`url(#${bodyGradId})`}
+        stroke={cRim}
+        strokeWidth="1.5"
         strokeLinejoin="round"
       />
+      {/* Left vertical sheen strip on waist */}
       <path
-        d="M10.5 17.5 C10.5 11.6 14.8 7.5 20 7.5"
-        stroke="rgba(255,255,255,0.95)"
-        strokeWidth="2.2"
+        d="M15.4 27.4 C14.6 31.8 13.7 36.2 13.6 40.3"
+        stroke="rgba(255,255,255,0.48)"
+        strokeWidth="1.7"
         strokeLinecap="round"
         fill="none"
       />
-      <circle
-        cx="20"
-        cy="18.2"
-        r="8.4"
-        fill={`url(#${coreGradId})`}
-        stroke={cRim}
-        strokeWidth="1.2"
+      {/* Right bottom bounce rim */}
+      <path
+        d="M25.6 33.6 C26.3 36.5 26.8 39.0 26.8 40.7"
+        stroke={cBounce}
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        fill="none"
       />
+
+      {/* Crisp white collar ring between waist and dome head */}
+      <ellipse cx="20" cy="24.8" rx="7.6" ry="2.6" fill={`url(#${shellGradId})`} stroke="#1E293B" strokeWidth="1.35" />
+
+      {/* Outer acrylic halo shell around dome head */}
+      <circle cx="20" cy="14.6" r="10.9" fill={`url(#${shellGradId})`} stroke="#0F172A" strokeWidth="1.9" />
+
+      {/* Deep 3D acrylic sphere core */}
+      <circle cx="20" cy="14.6" r="8.6" fill={`url(#${headGradId})`} stroke={cRim} strokeWidth="1.15" />
+
+      {/* Top-left curved specular reflection */}
+      <path
+        d="M13.5 13.8 C13.6 9.8 16.5 7.4 20.1 7.6"
+        stroke="rgba(255,255,255,0.92)"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+        fill="none"
+      />
+      {/* Crisp studio gleam highlight */}
       <ellipse
-        cx="17.2"
-        cy="14.9"
-        rx="3.1"
-        ry="1.8"
-        fill="rgba(255,255,255,0.78)"
-        transform="rotate(-24 17.2 14.9)"
+        cx="16.6"
+        cy="10.8"
+        rx="3.0"
+        ry="1.7"
+        fill="rgba(255,255,255,0.88)"
+        transform="rotate(-28 16.6 10.8)"
+      />
+      {/* Secondary pinpoint sparkle */}
+      <circle cx="22.8" cy="10.4" r="1.15" fill="rgba(255,255,255,0.7)" />
+      {/* Subtle lower bounce light */}
+      <path
+        d="M16.4 20.3 C18.5 21.6 21.8 21.5 23.7 20.1"
+        stroke={cBounce}
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        fill="none"
       />
     </svg>
   );
@@ -529,12 +576,18 @@ export function Board2D({
                 style={{
                   left: `${leftPct}%`,
                   top: `${topPct}%`,
-                  width: `${7.7 * scale}%`,
-                  height: `${9.65 * scale}%`,
+                  width: `${8.1 * scale}%`,
+                  height: `${10.1 * scale}%`,
                   zIndex,
                 }}
                 aria-label={`${token.color} goti ${token.id + 1}${isAttacker ? ' (can capture!)' : isMovable ? ' (tap to move)' : ''}`}
               >
+                {isMovable && (
+                  <span
+                    className={`pin-orbit-ring ${isAttacker ? 'attacker' : `orbit-${token.color}`}`}
+                    aria-hidden="true"
+                  />
+                )}
                 <span
                   className={`pin-anchor-ring ${
                     isAttacker ? 'attacker-ring' : isMovable ? `movable-${token.color}` : ''
@@ -560,7 +613,7 @@ export function Board2D({
                     key={`${token.key}-hop-${hopSeq}`}
                     className="pin-body-wrap"
                     initial={{ y: 0, scale: 1 }}
-                    animate={{ y: [0, -14, 0], scale: [1, 1.28, 1] }}
+                    animate={{ y: [0, -14, 0], scale: [1, 1.25, 1] }}
                     transition={{ duration: stepDurationSec, ease: 'easeInOut', times: [0, 0.5, 1] }}
                   >
                     <TeardropPinGoti color={token.color} />

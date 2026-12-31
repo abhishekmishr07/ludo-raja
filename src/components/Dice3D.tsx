@@ -144,27 +144,33 @@ export function Dice3D({ value, rollTrigger, rolling, canRoll, currentTurn, sixG
     };
   }, [value, rollTrigger]);
 
+  const isReady = canRoll && !rolling;
+
   return (
-    <button
-      type="button"
-      onClick={onRoll}
-      disabled={!canRoll || rolling}
-      className={`dice-well well-${currentTurn} ${canRoll && !rolling ? `ready ready-${currentTurn}` : ''} ${sixGlow ? 'six-glow' : ''}`}
-      aria-label={canRoll ? `Roll dice for ${currentTurn}` : `Dice shows ${value}`}
-    >
-      <div className="dice3d-scene">
-        <div
-          ref={cubeRef}
-          className="dice3d-cube-js"
-        >
-          <DiceFace value={1} />
-          <DiceFace value={2} />
-          <DiceFace value={3} />
-          <DiceFace value={4} />
-          <DiceFace value={5} />
-          <DiceFace value={6} />
+    <div className={`dice-pedestal ${isReady ? 'active-turn' : ''} ${sixGlow ? 'six-glow' : ''}`}>
+      {isReady && <span className="dice-gold-halo" aria-hidden="true" />}
+      {isReady && <span className="dice-gold-ring" aria-hidden="true" />}
+      <button
+        type="button"
+        onClick={onRoll}
+        disabled={!canRoll || rolling}
+        className={`dice-well well-${currentTurn} ${isReady ? `ready ready-${currentTurn}` : ''} ${sixGlow ? 'six-glow' : ''}`}
+        aria-label={canRoll ? `Roll dice for ${currentTurn}` : `Dice shows ${value}`}
+      >
+        <div className="dice3d-scene">
+          <div
+            ref={cubeRef}
+            className="dice3d-cube-js"
+          >
+            <DiceFace value={1} />
+            <DiceFace value={2} />
+            <DiceFace value={3} />
+            <DiceFace value={4} />
+            <DiceFace value={5} />
+            <DiceFace value={6} />
+          </div>
         </div>
-      </div>
-    </button>
+      </button>
+    </div>
   );
 }

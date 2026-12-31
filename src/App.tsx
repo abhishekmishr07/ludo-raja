@@ -39,7 +39,6 @@ import {
 } from './game';
 import {
   QUICK_BAR_EMOJIS,
-  QUICK_EMOJIS,
   SOCIAL_COOLDOWN_MS,
   type AckResult,
   type ChatMessage,
@@ -116,19 +115,21 @@ function AvatarWithTimer({
   name,
   isActive,
   progress,
+  urgent = false,
 }: {
   color: PlayerColor;
   name: string;
   isActive: boolean;
   progress: number; // 0..1 remaining
+  urgent?: boolean;
 }) {
-  const strokeColor = color === 'blue' ? '#5886C6' : '#F0B94D';
+  const strokeColor = urgent ? '#ef4444' : color === 'blue' ? '#5886C6' : '#F0B94D';
   const offset = RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, progress)));
 
   return (
-    <div className="avatar-ring-wrap">
+    <div className={`avatar-ring-wrap ${isActive && urgent ? 'timer-urgent' : ''}`}>
       <svg viewBox="0 0 44 44" className="timer-ring-svg" aria-hidden="true">
-        <circle cx="22" cy="22" r={RING_RADIUS} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="3" />
+        <circle cx="22" cy="22" r={RING_RADIUS} fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="3.2" />
         {isActive && (
           <circle
             cx="22"
@@ -136,11 +137,11 @@ function AvatarWithTimer({
             r={RING_RADIUS}
             fill="none"
             stroke={strokeColor}
-            strokeWidth="3"
+            strokeWidth="3.2"
             strokeLinecap="round"
             strokeDasharray={RING_CIRCUMFERENCE}
             strokeDashoffset={offset}
-            style={{ transition: 'stroke-dashoffset 0.25s linear' }}
+            style={{ transition: 'stroke-dashoffset 0.25s linear, stroke 0.2s ease' }}
           />
         )}
       </svg>
@@ -524,6 +525,20 @@ export function App() {
     }
   }, [view, gameState.status, gameState.currentTurn, gameState.phase, playMode, myColor]);
 
+  // Subtle light haptic pulse on each of the final 4 seconds during the local player's turn
+  useEffect(() => {
+    if (view !== 'game' || gameState.status !== 'playing') return;
+    const isLocalActive = playMode === 'demo' || gameState.currentTurn === myColor;
+    if (!isLocalActive || secondsLeft > 4 || secondsLeft < 1) return;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(18);
+      }
+    } catch {
+      // Ignore unsupported/restricted vibration
+    }
+  }, [view, gameState.status, gameState.currentTurn, playMode, myColor, secondsLeft]);
+
   useEffect(() => {
     try {
       localStorage.setItem(NAME_KEY, myName);
@@ -591,7 +606,7 @@ export function App() {
               mv.nextState,
               true,
             );
-          }, 180);
+          }, 250);
           return;
         }
         setGameState(payload.nextState);
@@ -1043,7 +1058,7 @@ export function App() {
             mv.state,
             true,
           );
-        }, 180);
+        }, 250);
         return;
       }
       setGameState(res.state);
@@ -1134,7 +1149,7 @@ export function App() {
               mv.state,
               true,
             );
-          }, 180);
+          }, 250);
           return;
         }
         setGameState(rRes.state);
@@ -1549,16 +1564,21 @@ export function App() {
                     <span aria-hidden="true">🔑</span>
                     <span>Join Room</span>
                   </button>
-                </motion.div>
 
-                <div className="home-quick-actions">
-                  <button type="button" className="home-demo-link" onClick={handleStartBot}>
-                    🤖 Play vs Bot
+                  <div className="home-secondary-divider" aria-hidden="true">
+                    <span>OR PLAY INSTANTLY</span>
+                  </div>
+
+                  <button type="button" className="btn-secondary-pill" onClick={handleStartBot}>
+                    <span aria-hidden="true">🤖</span>
+                    <span>Play vs Bot</span>
                   </button>
-                  <button type="button" className="home-demo-link" onClick={handleStartDemo}>
-                    Quick Demo · 2P
+
+                  <button type="button" className="btn-secondary-pill demo" onClick={handleStartDemo}>
+                    <span aria-hidden="true">⚡</span>
+                    <span>Quick Demo • 2P</span>
                   </button>
-                </div>
+                </motion.div>
               </motion.main>
             )}
 
@@ -1685,49 +1705,82 @@ export function App() {
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.14 }}
               >
-                {/* 1. Compact Header: Back | Tap-to-copy Room Code | Sound */}
-                <header className="compact-header">
-                  <button
-                    type="button"
-                    className="hdr-btn"
-                    onClick={() => setConfirmLeaveOpen(true)}
-                    aria-label="Leave game"
-                  >
-                    <ArrowLeft size={18} />
-                  </button>
+                {/* 1. Ultra-Slim Smart Top Bar (h-12): Back + Online/Offline | Room Code + Sound */}
+                <header className="compact-header slim-top-bar">
+                  <div className="top-bar-group">
+                    <button
+                      type="button"
+                      className="hdr-btn hdr-circle"
+                      onClick={() => setConfirmLeaveOpen(true)}
+                      aria-label="Leave game"
+                    >
+                      <ArrowLeft size={17} />
+                    </button>
 
-                  <button
-                    type="button"
-                    className="room-copy-pill"
-                    onClick={handleCopyCode}
-                    aria-label="Copy room code"
-                  >
-                    <span className={`conn-dot ${reconnecting || opponentOffline ? 'warn' : ''}`} />
-                    <span>
-                      {reconnecting
-                        ? 'Reconnecting...'
-                        : opponentOffline
-                          ? 'Offline'
-                          : copied
-                            ? 'Copied!'
-                            : roomCode}
-                    </span>
-                    {!reconnecting && !opponentOffline && (copied ? <Check size={13} /> : <Copy size={13} />)}
-                  </button>
+                    {(() => {
+                      const isOnlineLive = playMode === 'online' && !reconnecting && !opponentOffline;
+                      const statusLabel = reconnecting
+                        ? 'Reconnecting'
+                        : isOnlineLive
+                          ? 'Online'
+                          : 'Offline';
+                      return (
+                        <span
+                          className={`live-status-pill ${isOnlineLive ? 'online' : 'offline'}`}
+                          aria-live="polite"
+                        >
+                          <span className={`live-dot ${isOnlineLive ? 'online' : 'offline'}`} />
+                          <span>{statusLabel}</span>
+                        </span>
+                      );
+                    })()}
+                  </div>
 
-                  <button
-                    type="button"
-                    className="hdr-btn"
-                    onClick={() => {
-                      setMuted((m) => !m);
-                      setSoundMenuOpen(false);
-                    }}
-                    aria-label={muted ? 'Unmute sound' : 'Mute sound'}
-                    title={muted ? 'Unmute' : 'Mute'}
-                  >
-                    {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
-                  </button>
+                  <div className="top-bar-group">
+                    <button
+                      type="button"
+                      className="room-copy-pill"
+                      onClick={handleCopyCode}
+                      aria-label="Copy room code"
+                    >
+                      <span>{copied ? 'Copied!' : roomCode}</span>
+                      {copied ? <Check size={13} /> : <Copy size={13} />}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="hdr-btn hdr-circle"
+                      onClick={() => {
+                        setMuted((m) => !m);
+                        setSoundMenuOpen(false);
+                      }}
+                      aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+                      title={muted ? 'Unmute' : 'Mute'}
+                    >
+                      {muted ? <VolumeX size={17} /> : <Volume2 size={17} />}
+                    </button>
+                  </div>
                 </header>
+
+                <AnimatePresence>
+                  {(opponentOffline || reconnecting) && (
+                    <motion.div
+                      className="offline-alert-banner"
+                      initial={{ opacity: 0, y: -6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={{ duration: 0.16 }}
+                      role="status"
+                    >
+                      <span className="live-dot offline" />
+                      <span>
+                        {reconnecting
+                          ? 'Connection lost — attempting to reconnect...'
+                          : `${oppDisplayName} disconnected — waiting to rejoin`}
+                      </span>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
 
                 <AnimatePresence>
                   {soundMenuOpen && (
@@ -1767,10 +1820,10 @@ export function App() {
                   )}
                 </AnimatePresence>
 
-                {/* 2. Opponent Card — adjacent to TOP-RIGHT opponent yard */}
+                {/* 2. Opponent Card — compact, top-right above board */}
                 <div className="corner-row top-right">
                   <div
-                    className={`player-chip mirrored ${
+                    className={`player-chip compact mirrored ${
                       gameState.currentTurn === opponentColor ? `active-${opponentColor}` : ''
                     } ${sixGlowPlayer === opponentColor ? 'six-glow' : ''}`}
                   >
@@ -1779,12 +1832,13 @@ export function App() {
                       name={oppDisplayName}
                       isActive={gameState.status === 'playing' && gameState.currentTurn === opponentColor}
                       progress={timerProgress}
+                      urgent={gameState.currentTurn === opponentColor && isTimerUrgent}
                     />
                     <div className="chip-info">
                       <span className="chip-name">{oppDisplayName}</span>
                       <div className="chip-dots" aria-label={`${oppHomeCount} of ${requiredHome} home`}>
                         {gameState.status === 'playing' && gameState.currentTurn === opponentColor && (
-                          <span className="chip-timer-sec">{secondsLeft}s</span>
+                          <span className={`chip-timer-sec ${isTimerUrgent ? 'urgent' : ''}`}>{secondsLeft}s</span>
                         )}
                         {Array.from({ length: requiredHome }).map((_, i) => (
                           <span key={i} className={`home-dot ${i < oppHomeCount ? `done-${opponentColor}` : ''}`} />
@@ -1802,7 +1856,7 @@ export function App() {
                   </div>
                 </div>
 
-                {/* 3. Classic 4-Colour Ludo Board (ALWAYS rotated so viewer = bottom-left!) */}
+                {/* 3. Enlarged Classic 4-Colour Ludo Board (97vw, max 490px, always rotated viewer bottom-left!) */}
                 <div className="board-wrap">
                   <Board2D
                     tokens={gameState.tokens}
@@ -1826,157 +1880,38 @@ export function App() {
                   />
                 </div>
 
-                {/* 4. Your Card + 1-Tap Quick Reaction Bar */}
-                <div className="corner-row bottom-left with-quick-bar">
-                  <div
-                    className={`player-chip ${
-                      gameState.currentTurn === viewerColor ? `active-${viewerColor}` : ''
-                    } ${sixGlowPlayer === viewerColor ? 'six-glow' : ''}`}
-                  >
-                    <AvatarWithTimer
-                      color={viewerColor}
-                      name={myDisplayName}
-                      isActive={gameState.status === 'playing' && gameState.currentTurn === viewerColor}
-                      progress={timerProgress}
-                    />
-                    <div className="chip-info">
-                      <span className="chip-name">{myDisplayName}</span>
-                      <div className="chip-dots" aria-label={`${myHomeCount} of ${requiredHome} home`}>
-                        {Array.from({ length: requiredHome }).map((_, i) => (
-                          <span key={i} className={`home-dot ${i < myHomeCount ? `done-${viewerColor}` : ''}`} />
-                        ))}
-                        {gameState.status === 'playing' && gameState.currentTurn === viewerColor && (
-                          <span className="chip-timer-sec">{secondsLeft}s</span>
-                        )}
-                      </div>
-                      {gameState.status === 'playing' && gameState.currentTurn === viewerColor && (
-                        <div className="chip-timer-bar-track" aria-hidden="true">
-                          <div
-                            className={`chip-timer-bar-fill ${isTimerUrgent ? 'urgent' : viewerColor}`}
-                            style={{ width: `${Math.max(0, Math.min(100, timerProgress * 100))}%` }}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Floating 1-Tap Quick Reaction Bar */}
-                  <div
-                    className={`quick-reaction-bar ${socialCooldownProgress > 0 ? 'cooling' : ''}`}
-                    role="toolbar"
-                    aria-label="Quick reactions"
-                  >
-                    {socialCooldownProgress > 0 && (
-                      <span
-                        className="qr-cooldown-sweep"
-                        style={{ width: `${Math.round(socialCooldownProgress * 100)}%` }}
-                        aria-hidden="true"
-                      />
-                    )}
-                    {QUICK_BAR_EMOJIS.map((emoji) => (
-                      <button
-                        key={emoji}
-                        type="button"
-                        disabled={socialCooldownProgress > 0}
-                        className="qr-emoji-btn"
-                        onClick={() => handleSendEmoji(emoji)}
-                        aria-label={`React ${emoji}`}
-                      >
-                        {emoji}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      className={`qr-chat-btn ${chatOpen ? 'active' : ''}`}
-                      onClick={() => {
-                        setEmojiTrayOpen(false);
-                        setPopupMsgs([]);
-                        setChatOpen(true);
-                        setUnreadChat(false);
-                      }}
-                      aria-label="Open quick chat phrases"
-                    >
-                      {socialCooldownProgress > 0 && (
-                        <svg className="qr-cooldown-ring" viewBox="0 0 28 28" aria-hidden="true">
-                          <circle
-                            cx="14"
-                            cy="14"
-                            r="12"
-                            fill="none"
-                            stroke="rgba(240, 185, 77, 0.9)"
-                            strokeWidth="2.2"
-                            strokeDasharray={2 * Math.PI * 12}
-                            strokeDashoffset={2 * Math.PI * 12 * (1 - socialCooldownProgress)}
-                            strokeLinecap="round"
-                          />
-                        </svg>
-                      )}
-                      <span className="qr-chat-icon" aria-hidden="true">💬</span>
-                      {unreadChat && <span className="qr-unread-dot" aria-label="Unread message" />}
-                    </button>
-                  </div>
-                </div>
-
-                {/* 5. Bottom Action Dock: Round Chat | Larger Ivory 3D Dice | Round Emoji */}
-                <footer className="action-dock">
-                  <AnimatePresence>
-                    {emojiTrayOpen && (
-                      <motion.div
-                        className="emoji-tray"
-                        initial={{ opacity: 0, y: 10, scale: 0.96 }}
-                        animate={{ opacity: 1, y: 0, scale: 1 }}
-                        exit={{ opacity: 0, y: 8, scale: 0.96 }}
-                        transition={{ duration: 0.14 }}
-                      >
-                        {QUICK_EMOJIS.map((emoji) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            disabled={socialCooldownProgress > 0}
-                            className="emoji-pick"
-                            onClick={() => handleSendEmoji(emoji)}
-                            aria-label={`Send ${emoji}`}
-                          >
-                            {emoji}
-                          </button>
-                        ))}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-
-                  <button
-                    type="button"
-                    className={`round-icon-btn ${chatOpen ? 'active' : ''}`}
-                    onClick={() => {
-                      setEmojiTrayOpen(false);
-                      setPopupMsgs([]);
-                      setChatOpen(true);
-                      setUnreadChat(false);
-                    }}
-                    aria-label="Open chat"
-                  >
-                    <MessageCircle size={20} />
-                    {unreadChat && <span className="unread-dot" aria-label="Unread message" />}
-                  </button>
-
-                  <div className="dice-center-col">
+                {/* 4. Symmetric 3-Column Bottom Dock: Local Profile | Raised Center 3D Dice | Chat & Emoji */}
+                <footer className="action-dock dock-3col">
+                  {/* Bottom-Left: Local Player Compact Profile Card */}
+                  <div className="dock-zone dock-left">
                     <div
-                      className={`turn-status-text ${
-                        toast
-                          ? toast.warn
-                            ? 'warn'
-                            : 'toast'
-                          : isMyTurn
-                            ? `mine-${gameState.currentTurn}`
-                            : ''
-                      }`}
+                      className={`player-chip compact dock-player-chip ${
+                        gameState.currentTurn === viewerColor ? `active-${viewerColor}` : ''
+                      } ${sixGlowPlayer === viewerColor ? 'six-glow' : ''}`}
                     >
-                      <span>{turnLabel}</span>
-                      {gameState.consecutiveSixes > 0 && !toast && (
-                        <span className="dice-streak">{gameState.consecutiveSixes}×6</span>
-                      )}
+                      <AvatarWithTimer
+                        color={viewerColor}
+                        name={myDisplayName}
+                        isActive={gameState.status === 'playing' && gameState.currentTurn === viewerColor}
+                        progress={timerProgress}
+                        urgent={gameState.currentTurn === viewerColor && isTimerUrgent}
+                      />
+                      <div className="chip-info">
+                        <span className="chip-name">{myDisplayName}</span>
+                        <div className="chip-dots" aria-label={`${myHomeCount} of ${requiredHome} home`}>
+                          {Array.from({ length: requiredHome }).map((_, i) => (
+                            <span key={i} className={`home-dot ${i < myHomeCount ? `done-${viewerColor}` : ''}`} />
+                          ))}
+                          {gameState.status === 'playing' && gameState.currentTurn === viewerColor && (
+                            <span className={`chip-timer-sec ${isTimerUrgent ? 'urgent' : ''}`}>{secondsLeft}s</span>
+                          )}
+                        </div>
+                      </div>
                     </div>
+                  </div>
 
+                  {/* Dead-Center: Raised Circular Pedestal + Glowing 3D Dice + Turn Pill */}
+                  <div className="dock-zone dock-center">
                     <Dice3D
                       value={displayDice}
                       rollTrigger={rollTrigger}
@@ -1986,16 +1921,99 @@ export function App() {
                       sixGlow={sixGlowPlayer !== null}
                       onRoll={handleRollDice}
                     />
+                    <div
+                      className={`turn-status-pill ${
+                        toast
+                          ? toast.warn
+                            ? 'warn'
+                            : 'toast'
+                          : isMyTurn
+                            ? `mine-${gameState.currentTurn}`
+                            : 'waiting'
+                      }`}
+                    >
+                      <span>{turnLabel}</span>
+                      {gameState.consecutiveSixes > 0 && !toast && (
+                        <span className="dice-streak">{gameState.consecutiveSixes}×6</span>
+                      )}
+                    </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className={`round-icon-btn ${emojiTrayOpen ? 'active' : ''}`}
-                    onClick={() => setEmojiTrayOpen((open) => !open)}
-                    aria-label="Send emoji"
-                  >
-                    <Smile size={20} />
-                  </button>
+                  {/* Bottom-Right: Chat & Emoji Buttons + Floating 1-Tap Emoji Bar above Smiley */}
+                  <div className="dock-zone dock-right">
+                    <AnimatePresence>
+                      {emojiTrayOpen && (
+                        <motion.div
+                          className={`emoji-popover-bar ${socialCooldownProgress > 0 ? 'cooling' : ''}`}
+                          role="toolbar"
+                          aria-label="Quick emoji reactions"
+                          initial={{ opacity: 0, y: 10, scale: 0.9 }}
+                          animate={{ opacity: 1, y: 0, scale: 1 }}
+                          exit={{ opacity: 0, y: 8, scale: 0.92 }}
+                          transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                        >
+                          {socialCooldownProgress > 0 && (
+                            <span
+                              className="qr-cooldown-sweep"
+                              style={{ width: `${Math.round(socialCooldownProgress * 100)}%` }}
+                              aria-hidden="true"
+                            />
+                          )}
+                          {QUICK_BAR_EMOJIS.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              disabled={socialCooldownProgress > 0}
+                              className="qr-emoji-btn"
+                              onClick={() => handleSendEmoji(emoji)}
+                              aria-label={`React ${emoji}`}
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    <button
+                      type="button"
+                      className={`round-icon-btn ${chatOpen ? 'active' : ''}`}
+                      onClick={() => {
+                        setEmojiTrayOpen(false);
+                        setPopupMsgs([]);
+                        setChatOpen(true);
+                        setUnreadChat(false);
+                      }}
+                      aria-label="Open chat"
+                    >
+                      <MessageCircle size={20} />
+                      {unreadChat && <span className="unread-dot" aria-label="Unread message" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`round-icon-btn ${emojiTrayOpen ? 'active' : ''}`}
+                      onClick={() => setEmojiTrayOpen((open) => !open)}
+                      aria-label="Send emoji"
+                    >
+                      {socialCooldownProgress > 0 && (
+                        <svg className="qr-cooldown-ring" viewBox="0 0 46 46" aria-hidden="true">
+                          <circle
+                            cx="23"
+                            cy="23"
+                            r="21"
+                            fill="none"
+                            stroke="rgba(240, 185, 77, 0.9)"
+                            strokeWidth="2.4"
+                            strokeDasharray={2 * Math.PI * 21}
+                            strokeDashoffset={2 * Math.PI * 21 * (1 - socialCooldownProgress)}
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      )}
+                      <Smile size={20} />
+                    </button>
+                  </div>
                 </footer>
 
                 <ChatDrawer
